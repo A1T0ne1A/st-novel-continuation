@@ -334,6 +334,11 @@ async function check(browser) {
                     ],
                 });
             }
+            if (prompt.includes('人物梳理专家')) {
+                return JSON.stringify([
+                    { name: '林清雪', aliases: ['林清雪', '师姐'] },
+                ]);
+            }
             if (prompt.includes('角色精细化分析专家')) {
                 window.scanPrompts = (window.scanPrompts || []).concat(prompt);
                 const stage = prompt.includes('【前期】') ? '前期' : prompt.includes('【中期】') ? '中期' : '后期';
@@ -392,14 +397,17 @@ async function check(browser) {
     assert.ok(await page.evaluate(() => lastCardPrompt.includes('【指定章节：第10章】') && !lastCardPrompt.includes('第500章')));
     // Restore v5 (enhanced) before character stage scan so we verify non-destructive lorebook merging
     await page.selectOption('#nc_rp_version', verValues[4]);
-    // Local full-novel character scanner -> early / middle / late stage lorebook entries
-    await page.fill('#nc_rp_scan_names', '林清雪, 师姐');
+    // AI extract main characters & aliases + batch scan selected characters -> early / middle / late stage lorebook entries
+    await click('#nc_do_rp_extract_chars');
+    await idle();
+    assert.equal(await page.locator('#nc_rp_char_chips .nc_char_chip').count(), 1);
+    assert.ok((await page.textContent('#nc_rp_char_chips .nc_char_chip')).includes('3次'));
     await page.selectOption('#nc_rp_scan_stages', '3');
     await page.fill('#nc_rp_scan_radius', '120');
-    await click('#nc_do_rp_scan');
+    await click('#nc_do_rp_scan_batch');
     await idle();
     assert.equal(await page.evaluate(() => window.scanPrompts.length), 3);
-    assert.ok(await page.evaluate(() => scanPrompts[0].includes('白衣') && scanPrompts[1].includes('拔剑') && scanPrompts[2].includes('黑斗篷')));
+    assert.ok(await page.evaluate(() => scanPrompts[0].includes('白衣') && scanPrompts[0].includes('穿着与衣橱') && scanPrompts[1].includes('拔剑') && scanPrompts[2].includes('黑斗篷')));
     assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), 7);
     await click('#nc_rp_lore_add');
     assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), 8);

@@ -270,6 +270,33 @@
     cursor: pointer;
 }
 
+#nc_panel .nc_char_chips:empty {
+    display: none;
+}
+
+#nc_panel .nc_char_chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin: 0;
+    padding: 4px 8px;
+    border: 1px solid var(--SmartThemeBorderColor, #555);
+    border-radius: 14px;
+    font-weight: normal;
+    font-size: 0.88em;
+    cursor: pointer;
+    opacity: 0.72;
+}
+
+#nc_panel .nc_char_chip.active {
+    opacity: 1;
+    border-color: var(--SmartThemeQuoteColor, #e18a24);
+}
+
+#nc_panel .nc_char_chip small {
+    opacity: 0.75;
+}
+
 #nc_panel .nc_note,
 #nc_empty {
     opacity: 0.75;

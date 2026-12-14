@@ -103,13 +103,31 @@ ${entryTitle ? '（当前为指定章节切入，忽略后续大纲以防剧透�
 【当前切入点前情与正文】
 ${recent}`,
 
+    rpExtractChars: (title, bible, summaries) =>
+        `你是网络小说人物梳理专家。请根据小说《${title}》的故事档案与剧情摘要，提取全书最重要的 6~15 位主要角色（主角、核心女主/男配、重要反派与关键配角），并为每人列出在原文中可能出现的**所有称呼、别称、简称、绰号或头衔**（用于全文精准检索）。
+注意：不要列出过于宽泛的代词（如“他”“少女”“老人”），只列能明确指向该角色的称呼。
+
+请严格只输出一个合法 JSON 数组（不要输出任何额外说明）：
+[
+  { "name": "角色正式名", "aliases": ["正式名", "简称/小名", "称号/头衔"] }
+]
+
+【故事档案】
+${bible || '（无）'}
+
+【剧情摘要】
+${summaries || '（无）'}`,
+
     rpCharStage: ({ title, mainName, aliases, stageLabel, snippets }) =>
         `你是网络小说角色精细化分析专家。下面是从小说《${title}》【${stageLabel}】中，通过脚本检索出的角色「${mainName}」（含别称：${aliases.join(' / ')}）出场前后原文片段。
-请严格依据这些原文片段，为「${mainName}」在【${stageLabel}】整理一份高密度、可直接放进 SillyTavern 世界书的立体人设条目（300~550字），必须涵盖：
-1. 【外貌与穿着】衣着打扮、配饰、体型特征（原文未提及则略过，勿编造）
-2. 【神态与习惯动作】微表情、眼神、肢体习惯、情绪反应方式
-3. 【语言风格与原话摘录】说话口吻、口头禅、句式特点，附 2~3 句原文原话或高度还原的典型台词
-4. 【行为逻辑与阶段状态】该阶段的性格侧重点、核心诉求、人际态度与处境变化
+请严格依据这些原文片段，为「${mainName}」在【${stageLabel}】整理一份高细节密度、可直接放进 SillyTavern 世界书的立体人设条目（400~700字）。凡是原文出现过的具体细节务必保留，原文未提及的维度简要跳过、绝不瞎编：
+
+1. 【外貌与长相】五官眉眼、发色发型、身形气质、标志性特征
+2. 【穿着与衣橱】出现过的具体衣服款式、颜色材质、配饰、随身物品/武器（有几套列几套）
+3. 【神态与习惯动作】常见微表情、眼神变化、标志性肢体小动作、不同情绪下的身体反应
+4. 【语言风格与原话】说话语气、口癖/自称/称呼习惯、句式节奏，摘录 2~4 句原文原话或极具代表性的台词
+5. 【性格与喜好日常】性格底色与反差、平时喜欢做什么/吃什么/去哪里、讨厌或忌讳什么、软肋与底线
+6. 【本阶段状态与关系】该阶段的核心处境、目标动机以及对主角/他人的态度变化
 
 只输出整理后的条目正文，不要写客套话或额外说明。
 
@@ -443,6 +461,7 @@ function defaultRp() {
         creator_notes: '',
         tags: [],
         lorebook: [],
+        extractedChars: [],
         versions: [],
         activeVersionId: '',
     };
@@ -529,6 +548,11 @@ function isValidRp(rp) {
         && (e.enabled === undefined || typeof e.enabled === 'boolean')
     );
     if (rp.lorebook !== undefined && !validLore(rp.lorebook)) return false;
+    if (rp.extractedChars !== undefined && (!Array.isArray(rp.extractedChars) || !rp.extractedChars.every(c =>
+        c && typeof c === 'object' && typeof c.name === 'string'
+        && Array.isArray(c.aliases) && c.aliases.every(a => typeof a === 'string')
+        && (c.selected === undefined || typeof c.selected === 'boolean')
+    ))) return false;
     if (rp.versions !== undefined && (!Array.isArray(rp.versions) || !rp.versions.every(v =>
         v && typeof v === 'object' && typeof v.id === 'string' && typeof v.label === 'string'
         && Number.isFinite(v.createdAt) && v.data && typeof v.data === 'object'
@@ -1139,6 +1163,24 @@ function chapterTitleAt(chapters, pos) {
     return chapters[ans]?.title || '';
 }
 
+const CHAR_DETAIL_RE = /身穿|穿着|一袭|衣袍|长裙|长袍|礼服|衬衫|外套|斗篷|靴|发簪|耳环|项链|佩剑|长发|短发|黑发|白发|眼眸|眸子|眉眼|容貌|脸庞|面容|身材|娇小|修长|轻笑|冷笑|微笑|皱眉|挑眉|抿唇|眼神|目光|瞥|眨|叹气|抱臂|指尖|抬手|转身|喜欢|爱吃|最爱|习惯|讨厌|平时|总是|[“”「」]/g;
+
+function scoreSnippet(text) {
+    CHAR_DETAIL_RE.lastIndex = 0;
+    let score = 0;
+    while (CHAR_DETAIL_RE.exec(text)) score++;
+    return score;
+}
+
+function countAliasHits(text, aliases) {
+    const clean = aliases.map(s => s.trim()).filter(Boolean);
+    if (!text || !clean.length) return 0;
+    const re = new RegExp(clean.map(s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'g');
+    let n = 0;
+    while (re.exec(text)) n++;
+    return n;
+}
+
 function extractCharacterSnippets(p, aliases, { radius = 200, stages = 3, maxCharsPerStage = 12000 } = {}) {
     const text = p.source || '';
     const { chapters } = sourceIndex(p);
@@ -1174,7 +1216,7 @@ function extractCharacterSnippets(p, aliases, { radius = 200, stages = 3, maxCha
             result.push({ label: stageNames[s], hits: 0, segments: 0, text: '' });
             continue;
         }
-        // 超出单阶段上限时均匀抽样，覆盖该阶段的早、中、晚
+        // 超出单阶段上限时，按时间分桶并在每桶中优先挑选包含穿着/外貌/神态/动作/台词细节的高分片段
         const estAvg = intervals.reduce((n, [a, b]) => n + (b - a), 0) / intervals.length;
         const maxCount = Math.max(1, Math.floor(maxCharsPerStage / Math.max(200, estAvg + 30)));
         const picked = [];
@@ -1182,14 +1224,22 @@ function extractCharacterSnippets(p, aliases, { radius = 200, stages = 3, maxCha
             picked.push(...intervals);
         } else {
             for (let i = 0; i < maxCount; i++) {
-                const idx = Math.floor((i * intervals.length) / maxCount);
-                picked.push(intervals[idx]);
+                const lo = Math.floor((i * intervals.length) / maxCount);
+                const hi = Math.max(lo + 1, Math.floor(((i + 1) * intervals.length) / maxCount));
+                let best = intervals[lo];
+                let bestScore = -1;
+                for (let j = lo; j < hi; j++) {
+                    const it = intervals[j];
+                    const sc = scoreSnippet(slice.slice(it[0], it[1])) * 3 + it[2];
+                    if (sc > bestScore) { bestScore = sc; best = it; }
+                }
+                picked.push(best);
             }
         }
         const parts = [];
         let used = 0;
         for (const [a, b] of picked) {
-            let chunk = slice.slice(a, b).trim();
+            const chunk = slice.slice(a, b).trim();
             const chTitle = chapterTitleAt(chapters, sStart + a);
             const block = `【${chTitle || stageNames[s]}】\n${chunk}`;
             if (used + block.length > maxCharsPerStage && parts.length) break;
@@ -1202,28 +1252,50 @@ function extractCharacterSnippets(p, aliases, { radius = 200, stages = 3, maxCha
     return { totalHits, stages: result };
 }
 
-async function scanCharacterStages() {
+async function extractRpCharacters() {
     const p = current;
     if (!p?.source) return notify('warning', '请先导入原文');
-    const rawNames = $('#nc_rp_scan_names').val().trim() || $('#nc_rp_target').val().trim();
-    const aliases = rawNames.split(/[,，、/]/).map(s => s.trim()).filter(Boolean);
-    if (!aliases.length) return notify('warning', '请填写要检索的角色名（可用逗号分隔别称，如：林清雪,清雪,师姐）');
-    const mainName = aliases[0];
-    const radius = Math.min(800, Math.max(80, Number($('#nc_rp_scan_radius').val()) || 200));
-    const stages = Math.min(3, Math.max(1, Number($('#nc_rp_scan_stages').val()) || 3));
-    const scanned = extractCharacterSnippets(p, aliases, { radius, stages });
-    if (!scanned.totalHits) {
-        return notify('warning', `原文中未检索到「${aliases.join(' / ')}」，请检查名称或别称`);
+    const sums = p.summaries.filter(x => x?.text);
+    if (!p.bible && !sums.length) {
+        return notify('warning', '请先在「② 分析」生成故事档案或分段摘要，AI 才能准确提取全书人物与别称');
     }
-    await runTask(`检索角色·${mainName}`, async () => {
-        const rp = ensureRp(p);
-        preserveCurrentVersion(rp);
+    await runTask('提取主要角色', async () => {
+        setProgress('AI 正在梳理主要角色与别称…');
         const s = settings();
+        const merged = sums.length ? await compressToLimit(p.title, sums, Math.min(s.bibleInputChars, 20000)) : '';
+        const raw = await callModel(PROMPTS.rpExtractChars(p.title, p.bible, merged), {
+            responseLength: Math.min(4096, Math.max(1536, s.utilityResponseTokens)),
+        });
+        const parsed = parseJsonBlock(raw);
+        const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.characters) ? parsed.characters : null;
+        if (!list?.length) throw new Error('未能解析出角色列表，请重试');
+        const rp = ensureRp(p);
+        rp.extractedChars = list.map(c => {
+            const name = String(c?.name || '').trim();
+            const rawAliases = Array.isArray(c?.aliases) ? c.aliases : [];
+            const aliases = [...new Set([name, ...rawAliases.map(a => String(a || '').trim())].filter(Boolean))];
+            return { name, aliases, selected: true };
+        }).filter(c => c.name);
+        renderRpCharChips(rp);
+        await saveNow();
+        notify('success', `已提取 ${rp.extractedChars.length} 位主要角色及别称，可勾选后批量检索建档`);
+    });
+}
+
+async function runCharStageScan(p, charList, { radius, stages }) {
+    const rp = ensureRp(p);
+    preserveCurrentVersion(rp);
+    const s = settings();
+    let totalAdded = 0;
+    let totalHitsAll = 0;
+    for (let ci = 0; ci < charList.length; ci++) {
+        const { name: mainName, aliases } = charList[ci];
+        const scanned = extractCharacterSnippets(p, aliases, { radius, stages });
+        totalHitsAll += scanned.totalHits;
         const activeStages = scanned.stages.filter(st => st.text);
-        let added = 0;
-        for (let i = 0; i < activeStages.length; i++) {
-            const st = activeStages[i];
-            setProgress(`角色全书检索 ${i + 1}/${activeStages.length}：${mainName}·${st.label}（命中 ${st.hits} 处，抽样 ${st.segments} 段）`);
+        for (let si = 0; si < activeStages.length; si++) {
+            const st = activeStages[si];
+            setProgress(`角色检索 [${ci + 1}/${charList.length}] ${mainName}·${st.label}（命中 ${st.hits} 处，精华 ${st.segments} 段）`);
             const content = await callModel(PROMPTS.rpCharStage({
                 title: p.title,
                 mainName,
@@ -1234,14 +1306,50 @@ async function scanCharacterStages() {
             const entryName = `${mainName}·${st.label}`;
             const keys = [...new Set([...aliases, entryName, `${mainName}${st.label}`])];
             mergeLoreEntries(rp, [{ name: entryName, keys, content, constant: false, enabled: true }]);
-            added++;
+            totalAdded++;
             renderRpLorebook();
             await saveNow();
         }
-        pushRpVersion(rp, `角色检索·${mainName}(${added}期)`);
+    }
+    if (totalAdded) {
+        const tag = charList.length === 1 ? `角色检索·${charList[0].name}(${totalAdded}期)` : `批量角色检索(${charList.length}人/${totalAdded}条)`;
+        pushRpVersion(rp, tag);
         renderRp();
         await saveNow();
-        notify('success', `「${mainName}」全书共命中 ${scanned.totalHits} 处，已生成 ${added} 条分期世界书条目`);
+    }
+    return { totalAdded, totalHitsAll };
+}
+
+async function scanCharacterStages() {
+    const p = current;
+    if (!p?.source) return notify('warning', '请先导入原文');
+    const rawNames = $('#nc_rp_scan_names').val().trim() || $('#nc_rp_target').val().trim();
+    const aliases = rawNames.split(/[,，、/]/).map(s => s.trim()).filter(Boolean);
+    if (!aliases.length) return notify('warning', '请填写角色名，或先点「AI 提取角色与别称」');
+    const mainName = aliases[0];
+    const radius = Math.min(800, Math.max(80, Number($('#nc_rp_scan_radius').val()) || 200));
+    const stages = Math.min(3, Math.max(1, Number($('#nc_rp_scan_stages').val()) || 3));
+    if (!countAliasHits(p.source, aliases)) {
+        return notify('warning', `原文中未检索到「${aliases.join(' / ')}」，请检查名称或别称`);
+    }
+    await runTask(`检索角色·${mainName}`, async () => {
+        const { totalAdded, totalHitsAll } = await runCharStageScan(p, [{ name: mainName, aliases }], { radius, stages });
+        notify('success', `「${mainName}」全书命中 ${totalHitsAll} 处，已生成 ${totalAdded} 条分期世界书条目`);
+    });
+}
+
+async function scanSelectedCharacters() {
+    const p = current;
+    if (!p?.source) return notify('warning', '请先导入原文');
+    const rp = ensureRp(p);
+    const selected = (rp.extractedChars || []).filter(c => c.selected && c.aliases?.length);
+    if (!selected.length) return notify('warning', '请先提取并勾选至少一位角色');
+    const radius = Math.min(800, Math.max(80, Number($('#nc_rp_scan_radius').val()) || 200));
+    const stages = Math.min(3, Math.max(1, Number($('#nc_rp_scan_stages').val()) || 3));
+    await runTask(`批量检索 ${selected.length} 位角色`, async () => {
+        const { totalAdded, totalHitsAll } = await runCharStageScan(p, selected, { radius, stages });
+        if (!totalAdded) return notify('warning', '选中角色在原文中均未检索到出场记录');
+        notify('success', `已完成 ${selected.length} 位角色全书检索（共命中 ${totalHitsAll} 处），生成 ${totalAdded} 条分期世界书条目`);
     });
 }
 
@@ -1691,7 +1799,12 @@ const PANEL_HTML = `
         <div class="nc_chunk_bar">
           <div class="nc_row nc_chunk_custom">
             <span class="nc_chunk_label">全书角色检索建档</span>
-            <input id="nc_rp_scan_names" class="text_pole" placeholder="角色名/别称（逗号分隔，如：林清雪,清雪,师姐）">
+            <div class="menu_button" id="nc_do_rp_extract_chars"><i class="fa-solid fa-user-tag"></i> AI 提取角色与别称</div>
+            <div class="menu_button nc_primary" id="nc_do_rp_scan_batch"><i class="fa-solid fa-layer-group"></i> 批量检索选中角色</div>
+          </div>
+          <div id="nc_rp_char_chips" class="nc_row nc_char_chips"></div>
+          <div class="nc_row nc_chunk_custom">
+            <input id="nc_rp_scan_names" class="text_pole" placeholder="单人检索：角色名/别称（逗号分隔，如：林清雪,清雪,师姐）">
           </div>
           <div class="nc_row nc_chunk_custom">
             <select id="nc_rp_scan_stages" class="text_pole" aria-label="分期数">
@@ -1700,9 +1813,9 @@ const PANEL_HTML = `
               <option value="1">全书汇总（1 条）</option>
             </select>
             <input type="number" id="nc_rp_scan_radius" class="text_pole" min="80" max="800" step="20" value="200" aria-label="前后检索字数" title="每次命中前后截取字数">
-            <div class="menu_button nc_primary" id="nc_do_rp_scan"><i class="fa-solid fa-magnifying-glass"></i> 检索生成分期条目</div>
+            <div class="menu_button" id="nc_do_rp_scan"><i class="fa-solid fa-magnifying-glass"></i> 检索单人分期</div>
           </div>
-          <div class="nc_note">本地脚本先按角色名/别称扫描全书出场前后字数并分期抽样，再交由 AI 总结外貌穿着、神态动作与原话风格，大幅降低上下文压力。</div>
+          <div class="nc_note">先让 AI 提取全书主要角色与别称，本地脚本再按前后字数优先抓取包含外貌、衣橱穿着、神态动作、原话台词与喜好的原文片段，分期总结成世界书条目。</div>
         </div>
         <label>角色卡名称</label>
         <input id="nc_rp_name" class="text_pole" placeholder="生成后可编辑">
@@ -1769,7 +1882,7 @@ let switching = false;
 function lockPanel(on) {
     $('#nc_project, #nc_file, #nc_backup_file, #nc_tools, #nc_chunk_mode, #nc_chunk_value, #nc_rp_mode, #nc_rp_entry_mode, #nc_rp_chapter_select, #nc_rp_version, #nc_rp_scan_stages').prop('disabled', on);
     $('#nc_panel textarea, #nc_direction, #nc_rp_target, #nc_rp_user_role, #nc_rp_name, #nc_rp_chapter_num, #nc_rp_scan_names, #nc_rp_scan_radius, .nc_lore_name, .nc_lore_keys').prop('readOnly', on);
-    $('#nc_panel .nc_lore_const').prop('disabled', on);
+    $('#nc_panel .nc_lore_const, #nc_panel .nc_char_check').prop('disabled', on);
     $('#nc_panel .nc_body .menu_button, #nc_actions .menu_button').toggleClass('disabled', on);
 }
 
@@ -1981,6 +2094,23 @@ function renderRpChapters(rp) {
     }
 }
 
+function renderRpCharChips(rp) {
+    const list = rp.extractedChars || [];
+    const $box = $('#nc_rp_char_chips').empty();
+    if (!list.length) return;
+    const text = current?.source || '';
+    $box.html(list.map((c, i) => {
+        const hits = countAliasHits(text, c.aliases || [c.name]);
+        const aliasTip = (c.aliases || []).join(' / ');
+        return `<label class="nc_char_chip ${c.selected ? 'active' : ''}" title="${esc(aliasTip)}">
+            <input type="checkbox" class="nc_char_check" data-index="${i}" ${c.selected ? 'checked' : ''}>
+            <span>${esc(c.name)}</span>
+            <small>${hits}次</small>
+        </label>`;
+    }).join(''));
+    if (busy || switching) lockPanel(true);
+}
+
 function renderRp() {
     const rp = current?.rp || defaultRp();
     $('#nc_rp_mode').val(rp.mode || 'world');
@@ -1997,6 +2127,7 @@ function renderRp() {
     $('#nc_rp_phi').val(rp.post_history_instructions || '');
     renderRpChapters(rp);
     renderRpVersions(rp);
+    renderRpCharChips(rp);
     renderRpLorebook();
 }
 
@@ -2308,7 +2439,18 @@ function bindEvents() {
         renderRp();
         await saveNow();
     }));
+    $doc.on('click', '#nc_do_rp_extract_chars', extractRpCharacters);
+    $doc.on('click', '#nc_do_rp_scan_batch', scanSelectedCharacters);
     $doc.on('click', '#nc_do_rp_scan', scanCharacterStages);
+    $doc.on('change', '.nc_char_check', function () {
+        const i = Number(this.dataset.index);
+        const item = current?.rp?.extractedChars?.[i];
+        if (!item) return;
+        item.selected = this.checked;
+        $(this).closest('.nc_char_chip').toggleClass('active', item.selected);
+        $('#nc_rp_scan_names').val((item.aliases || [item.name]).join(', '));
+        markDirty();
+    });
     const RP_FIELD_MAP = {
         nc_rp_target: 'target',
         nc_rp_user_role: 'userRole',
