@@ -28,7 +28,7 @@ async function check(browser) {
             continuations: [], createdAt: 1, updatedAt: 2,
         };
         const large = Array.from({ length: 500 }, (_, i) => {
-            const cameo = i === 10 ? '林清雪身穿白衣轻笑。' : i === 250 ? '师姐皱眉拔剑。' : i === 480 ? '林清雪披着黑斗篷冷声道：“够了。”' : '';
+            const cameo = i === 10 ? '林清雪身穿白衣轻笑，走过黑市酒馆油灯昏暗的石阶。' : i === 250 ? '师姐皱眉拔剑，黑市酒馆的掌柜压低声音说了规矩。' : i === 480 ? '林清雪披着黑斗篷冷声道：“够了。”' : '';
             return '第' + (i + 1) + '章\n' + cameo + '文'.repeat(2000) + '\n';
         }).join('');
         await new Promise((resolve, reject) => {
@@ -339,6 +339,15 @@ async function check(browser) {
                     { name: '林清雪', aliases: ['林清雪', '师姐'] },
                 ]);
             }
+            if (prompt.includes('地理与势力梳理专家')) {
+                return JSON.stringify([
+                    { name: '黑市酒馆', aliases: ['黑市酒馆', '酒馆'] },
+                ]);
+            }
+            if (prompt.includes('场景与风土设定专家')) {
+                window.placePrompt = prompt;
+                return '【环境】油灯昏暗的石阶，酒香混杂潮气。\n【规矩】掌柜立下规矩不得拔刀。';
+            }
             if (prompt.includes('角色精细化分析专家')) {
                 window.scanPrompts = (window.scanPrompts || []).concat(prompt);
                 const stage = prompt.includes('【前期】') ? '前期' : prompt.includes('【中期】') ? '中期' : '后期';
@@ -408,24 +417,36 @@ async function check(browser) {
     await idle();
     assert.equal(await page.evaluate(() => window.scanPrompts.length), 3);
     assert.ok(await page.evaluate(() => scanPrompts[0].includes('白衣') && scanPrompts[0].includes('穿着与衣橱') && scanPrompts[1].includes('拔剑') && scanPrompts[2].includes('黑斗篷')));
-    assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), 7);
+    // Realism enhancers: style corpus (local, zero AI), place scanner, and behavioral constraint injection
+    await click('#nc_do_rp_corpus');
+    await idle();
+    await click('#nc_do_rp_extract_places');
+    await idle();
+    assert.equal(await page.locator('#nc_rp_place_chips .nc_char_chip').count(), 1);
+    await click('#nc_do_rp_scan_places');
+    await idle();
+    assert.ok(await page.evaluate(() => window.placePrompt.includes('石阶') && window.placePrompt.includes('掌柜')));
+    assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), 9);
     await click('#nc_rp_lore_add');
-    assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), 8);
-    await click('#nc_rp_lore_list .nc_lore_del >> nth=7');
-    assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), 7);
+    assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), 10);
+    await click('#nc_rp_lore_list .nc_lore_del >> nth=9');
+    assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), 9);
     const cardDl = page.waitForEvent('download');
     await click('#nc_rp_export_card');
     const cardJson = JSON.parse(fs.readFileSync(await (await cardDl).path()).toString());
     assert.equal(cardJson.spec, 'chara_card_v2');
     assert.equal(cardJson.data.name, '长篇·剧情世界');
     assert.equal(cardJson.data.extensions.world, '长篇·剧情世界_世界书');
-    assert.equal(cardJson.data.post_history_instructions, '强化尾注：去AI味+独立意志防OOC');
-    assert.equal(cardJson.data.character_book.entries.length, 7);
+    assert.ok(cardJson.data.post_history_instructions.includes('强化尾注：去AI味+独立意志防OOC'));
+    assert.ok(cardJson.data.post_history_instructions.includes('【去AI套话】'));
+    assert.ok(cardJson.data.post_history_instructions.includes('【拒绝无脑顺从】'));
+    assert.ok(cardJson.data.post_history_instructions.includes('【硬性代价与因果】'));
+    assert.equal(cardJson.data.character_book.entries.length, 9);
     assert.equal(cardJson.data.character_book.entries[0].constant, true);
     const loreDl = page.waitForEvent('download');
     await click('#nc_rp_export_lore');
     const loreJson = JSON.parse(fs.readFileSync(await (await loreDl).path()).toString());
-    assert.equal(Object.keys(loreJson.entries).length, 7);
+    assert.equal(Object.keys(loreJson.entries).length, 9);
     assert.deepEqual(loreJson.entries['1'].key, ['主角', '阿明']);
     // Direct import into SillyTavern imports both lorebook (/api/worldinfo/edit) and character card (/api/characters/import)
     const worldPayloads = [];
@@ -440,7 +461,7 @@ async function check(browser) {
     assert.ok(await page.evaluate(() => window.refreshedWorlds >= 1));
     assert.equal(worldPayloads.length, 1);
     assert.equal(worldPayloads[0].name, '长篇·剧情世界_世界书');
-    assert.equal(Object.keys(worldPayloads[0].data.entries).length, 7);
+    assert.equal(Object.keys(worldPayloads[0].data.entries).length, 9);
     await click('#nc_rp_import_lore');
     await idle();
     assert.equal(worldPayloads.length, 2);

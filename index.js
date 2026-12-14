@@ -118,6 +118,34 @@ ${bible || '（无）'}
 【剧情摘要】
 ${summaries || '（无）'}`,
 
+    rpExtractPlaces: (title, bible, summaries) =>
+        `你是网络小说世界地理与势力梳理专家。请根据小说《${title}》的故事档案与剧情摘要，提取全书最重要的 5~12 个核心地点或势力据点（如城池、宗门、酒馆、黑市、学院、禁地、组织总部等），并为每个地点列出原文中可能出现的**所有称呼或简称**（用于全文检索）。
+
+请严格只输出一个合法 JSON 数组（不要输出任何额外说明）：
+[
+  { "name": "地点/势力正式名", "aliases": ["正式名", "简称/别称"] }
+]
+
+【故事档案】
+${bible || '（无）'}
+
+【剧情摘要】
+${summaries || '（无）'}`,
+
+    rpPlaceLore: ({ title, placeName, aliases, snippets }) =>
+        `你是网络小说场景与风土设定专家。下面是从小说《${title}》中检索出的地点/势力「${placeName}」（别称：${aliases.join(' / ')}）相关原文片段。
+请严格依据这些原文片段，整理一份 300~500 字、可直接放进 SillyTavern 世界书的立体风土条目，有原文细节务必保留，未提及则简要略过、绝不瞎编：
+
+1. 【环境与感官细节】建筑风貌、光线色调、气味声音、标志性地标
+2. 【势力归属与常驻人群】管事势力、常见人物阶层、日常氛围
+3. 【规矩、物价与禁忌】当地潜规则、交易方式或物价、绝对不能触犯的禁忌
+4. 【剧情关联与传闻】原作在此发生过的关键事件与当地流言
+
+只输出整理后的条目正文，不要写客套话或额外说明。
+
+【原文检索片段】
+${snippets}`,
+
     rpCharStage: ({ title, mainName, aliases, stageLabel, snippets }) =>
         `你是网络小说角色精细化分析专家。下面是从小说《${title}》【${stageLabel}】中，通过脚本检索出的角色「${mainName}」（含别称：${aliases.join(' / ')}）出场前后原文片段。
 请严格依据这些原文片段，为「${mainName}」在【${stageLabel}】整理一份高细节密度、可直接放进 SillyTavern 世界书的立体人设条目（400~700字）。凡是原文出现过的具体细节务必保留，原文未提及的维度简要跳过、绝不瞎编：
@@ -462,6 +490,8 @@ function defaultRp() {
         tags: [],
         lorebook: [],
         extractedChars: [],
+        extractedPlaces: [],
+        realism: { antiCliché: true, antiYesMan: true, hardCost: true },
         versions: [],
         activeVersionId: '',
     };
@@ -472,7 +502,7 @@ function ensureRp(p) {
     const rp = p.rp;
     const def = defaultRp();
     for (const [k, v] of Object.entries(def)) {
-        if (rp[k] === undefined) rp[k] = Array.isArray(v) ? [] : v;
+        if (rp[k] === undefined) rp[k] = Array.isArray(v) ? [] : (v && typeof v === 'object' ? { ...v } : v);
     }
     return rp;
 }
@@ -548,11 +578,15 @@ function isValidRp(rp) {
         && (e.enabled === undefined || typeof e.enabled === 'boolean')
     );
     if (rp.lorebook !== undefined && !validLore(rp.lorebook)) return false;
-    if (rp.extractedChars !== undefined && (!Array.isArray(rp.extractedChars) || !rp.extractedChars.every(c =>
+    const validNamedList = list => Array.isArray(list) && list.every(c =>
         c && typeof c === 'object' && typeof c.name === 'string'
         && Array.isArray(c.aliases) && c.aliases.every(a => typeof a === 'string')
         && (c.selected === undefined || typeof c.selected === 'boolean')
-    ))) return false;
+    );
+    if (rp.extractedChars !== undefined && !validNamedList(rp.extractedChars)) return false;
+    if (rp.extractedPlaces !== undefined && !validNamedList(rp.extractedPlaces)) return false;
+    if (rp.realism !== undefined && (!rp.realism || typeof rp.realism !== 'object' || Array.isArray(rp.realism)
+        || !['antiCliché', 'antiYesMan', 'hardCost'].every(k => rp.realism[k] === undefined || typeof rp.realism[k] === 'boolean'))) return false;
     if (rp.versions !== undefined && (!Array.isArray(rp.versions) || !rp.versions.every(v =>
         v && typeof v === 'object' && typeof v.id === 'string' && typeof v.label === 'string'
         && Number.isFinite(v.createdAt) && v.data && typeof v.data === 'object'
@@ -1076,6 +1110,23 @@ function buildCharacterBook(title, entries, bookName = `${title}_世界书`) {
     };
 }
 
+const REALISM_RULES = {
+    antiCliché: '【去AI套话】严禁使用“空气仿佛凝固”“嘴角勾起一抹不易察觉的弧度”“眼神晦暗不明”“心中五味杂陈”“时间仿佛静止”“如遭雷击”等陈词滥调与翻译腔；用具体感官细节、克制白描与原生口语表现情绪。',
+    antiYesMan: '【拒绝无脑顺从】所有NPC拥有独立立场、信息盲区与戒心：面对陌生或不信任的{{user}}会怀疑、敷衍、套话、讨价还价、冷淡拒绝甚至翻脸；严禁无理由倒贴、秒懂潜台词或强行推进好感。',
+    hardCost: '【硬性代价与因果】严格遵守世界观限制与现实代价：伤势、体力、力量消耗与钱财物资有限且不会凭空恢复；时间真实流逝；{{user}}的出格言行会留下目击者与风声，并引发势力或人物的真实连锁反应。',
+};
+
+function composePostHistory(rp) {
+    const base = (rp.post_history_instructions || '').trim();
+    const r = rp.realism || {};
+    const extras = Object.entries(REALISM_RULES)
+        .filter(([k]) => r[k])
+        .map(([, text]) => text)
+        .filter(text => !base.includes(text.slice(0, 10)));
+    if (!extras.length) return base;
+    return [base, `【真实度行为约束】\n${extras.join('\n')}`].filter(Boolean).join('\n\n');
+}
+
 function buildCharaCardV2(p) {
     const rp = ensureRp(p);
     const name = (rp.name || p.title || '未命名角色').trim();
@@ -1088,7 +1139,7 @@ function buildCharaCardV2(p) {
         mes_example: rp.mes_example || '',
         creator_notes: rp.creator_notes || `由「太监小说续写」从《${p.title}》生成`,
         system_prompt: rp.system_prompt || '',
-        post_history_instructions: rp.post_history_instructions || '',
+        post_history_instructions: composePostHistory(rp),
         alternate_greetings: (rp.alternate_greetings || []).filter(Boolean),
         tags: (rp.tags || []).filter(Boolean),
         creator: '太监小说续写',
@@ -1181,7 +1232,149 @@ function countAliasHits(text, aliases) {
     return n;
 }
 
-function extractCharacterSnippets(p, aliases, { radius = 200, stages = 3, maxCharsPerStage = 12000 } = {}) {
+const PLACE_DETAIL_RE = /街道|城墙|大门|石阶|屋檐|酒馆|客栈|集市|黑市|宗门|殿|塔|院|灯火|油灯|光线|阴暗|气味|酒香|血腥|潮湿|喧闹|寂静|规矩|禁忌|禁止|守卫|掌柜|管事|银子|金币|灵石|价格|交易|传闻|地盘|势力/g;
+
+function scoreRegex(text, re) {
+    re.lastIndex = 0;
+    let score = 0;
+    while (re.exec(text)) score++;
+    return score;
+}
+
+function extractStyleCorpus(p) {
+    const text = p?.source || '';
+    if (!text.length) return '';
+    const { chapters } = sourceIndex(p);
+    // 切成约 350~550 字的自然段窗口，跨全书抽样评估
+    const paras = text.split(/\n+/).map(s => s.trim()).filter(s => s.length >= 15 && !chapterTitle(s));
+    const windows = [];
+    let pos = 0;
+    for (let i = 0; i < paras.length; i++) {
+        let block = paras[i];
+        let j = i;
+        while (block.length < 320 && j + 1 < paras.length && block.length + paras[j + 1].length < 560) {
+            block += '\n' + paras[++j];
+        }
+        const idx = text.indexOf(paras[i], pos);
+        if (idx >= 0) pos = idx + paras[i].length;
+        if (block.length >= 120) windows.push({ start: Math.max(0, idx), text: block });
+        i = j;
+    }
+    if (!windows.length) return tailText(text, 1200);
+    const DIALOGUE_RE = /[“”「」]|说道|冷声|笑道|低声|问道|哼了一声/g;
+    const ENV_RE = /光|影|风|雨|夜|灯|月|雾|尘|冷|暖|街|屋|石|木|气味|声音|远方|天空/g;
+    const ACTION_RE = /拔|挥|退|闪|撞|抓|握|震|血|痛|骤然|猛地|刹那|一步|转身|抬手|目光/g;
+    const pickTop = (label, re, used) => {
+        let best = null, bestScore = -1;
+        for (const w of windows) {
+            if (used.some(u => Math.abs(u.start - w.start) < 1200)) continue;
+            const sc = scoreRegex(w.text, re);
+            if (sc > bestScore) { bestScore = sc; best = w; }
+        }
+        if (best) {
+            used.push(best);
+            const ch = chapterTitleAt(chapters, best.start);
+            return `【${label}${ch ? ` · ${ch}` : ''}】\n${best.text}`;
+        }
+        return '';
+    };
+    const used = [];
+    const samples = [
+        pickTop('原生对白示范', DIALOGUE_RE, used),
+        pickTop('环境白描示范', ENV_RE, used),
+        pickTop('动作张力示范', ACTION_RE, used),
+    ].filter(Boolean);
+    return `以下为《${p.title}》原作真实段落示范。请严格模仿其句式节奏、用词质感、对话口吻与描写密度，绝不要照抄原剧情：\n\n${samples.join('\n\n')}`;
+}
+
+async function buildStyleCorpusEntry() {
+    const p = current;
+    if (!p?.source) return notify('warning', '请先导入原文');
+    const rp = ensureRp(p);
+    preserveCurrentVersion(rp);
+    const content = extractStyleCorpus(p);
+    mergeLoreEntries(rp, [{
+        name: '原作笔触示范·真实语料',
+        keys: [p.title, '文风', '原作语料'],
+        content,
+        constant: true,
+        enabled: true,
+    }]);
+    pushRpVersion(rp, '注入原作语料示范');
+    renderRp();
+    await saveNow();
+    notify('success', '已从原文精选真实对白/环境/动作片段，写入常驻世界书条目「原作笔触示范·真实语料」');
+}
+
+async function extractRpPlaces() {
+    const p = current;
+    if (!p?.source) return notify('warning', '请先导入原文');
+    const sums = p.summaries.filter(x => x?.text);
+    if (!p.bible && !sums.length) {
+        return notify('warning', '请先在「② 分析」生成故事档案或分段摘要，AI 才能准确提取地点与势力');
+    }
+    await runTask('提取地点与势力', async () => {
+        setProgress('AI 正在梳理全书核心地点与势力…');
+        const s = settings();
+        const merged = sums.length ? await compressToLimit(p.title, sums, Math.min(s.bibleInputChars, 20000)) : '';
+        const raw = await callModel(PROMPTS.rpExtractPlaces(p.title, p.bible, merged), {
+            responseLength: Math.min(4096, Math.max(1536, s.utilityResponseTokens)),
+        });
+        const parsed = parseJsonBlock(raw);
+        const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.places) ? parsed.places : null;
+        if (!list?.length) throw new Error('未能解析出地点列表，请重试');
+        const rp = ensureRp(p);
+        rp.extractedPlaces = list.map(c => {
+            const name = String(c?.name || '').trim();
+            const rawAliases = Array.isArray(c?.aliases) ? c.aliases : [];
+            const aliases = [...new Set([name, ...rawAliases.map(a => String(a || '').trim())].filter(Boolean))];
+            return { name, aliases, selected: true };
+        }).filter(c => c.name);
+        renderRpPlaceChips(rp);
+        await saveNow();
+        notify('success', `已提取 ${rp.extractedPlaces.length} 个核心地点/势力，可勾选后批量生成风土世界书`);
+    });
+}
+
+async function scanSelectedPlaces() {
+    const p = current;
+    if (!p?.source) return notify('warning', '请先导入原文');
+    const rp = ensureRp(p);
+    const selected = (rp.extractedPlaces || []).filter(c => c.selected && c.aliases?.length);
+    if (!selected.length) return notify('warning', '请先提取并勾选至少一个地点或势力');
+    const radius = Math.min(800, Math.max(80, Number($('#nc_rp_scan_radius').val()) || 200));
+    await runTask(`批量检索 ${selected.length} 个地点`, async () => {
+        preserveCurrentVersion(rp);
+        const s = settings();
+        let added = 0;
+        for (let i = 0; i < selected.length; i++) {
+            const { name: placeName, aliases } = selected[i];
+            const scanned = extractCharacterSnippets(p, aliases, {
+                radius, stages: 1, maxCharsPerStage: 10000, scorer: t => scoreRegex(t, PLACE_DETAIL_RE),
+            });
+            const snippets = scanned.stages[0]?.text;
+            if (!snippets) continue;
+            setProgress(`地点风土检索 [${i + 1}/${selected.length}] ${placeName}（命中 ${scanned.totalHits} 处）`);
+            const content = await callModel(PROMPTS.rpPlaceLore({
+                title: p.title,
+                placeName,
+                aliases,
+                snippets,
+            }), { responseLength: Math.min(4096, Math.max(1536, s.utilityResponseTokens)) });
+            mergeLoreEntries(rp, [{ name: `地点·${placeName}`, keys: aliases, content, constant: false, enabled: true }]);
+            added++;
+            renderRpLorebook();
+            await saveNow();
+        }
+        if (!added) return notify('warning', '选中地点在原文中均未检索到相关描写');
+        pushRpVersion(rp, `地点风土(${added}条)`);
+        renderRp();
+        await saveNow();
+        notify('success', `已生成 ${added} 条地点/势力风土世界书条目`);
+    });
+}
+
+function extractCharacterSnippets(p, aliases, { radius = 200, stages = 3, maxCharsPerStage = 12000, scorer = scoreSnippet } = {}) {
     const text = p.source || '';
     const { chapters } = sourceIndex(p);
     const cleanAliases = aliases.map(s => s.trim()).filter(Boolean);
@@ -1230,7 +1423,7 @@ function extractCharacterSnippets(p, aliases, { radius = 200, stages = 3, maxCha
                 let bestScore = -1;
                 for (let j = lo; j < hi; j++) {
                     const it = intervals[j];
-                    const sc = scoreSnippet(slice.slice(it[0], it[1])) * 3 + it[2];
+                    const sc = scorer(slice.slice(it[0], it[1])) * 3 + it[2];
                     if (sc > bestScore) { bestScore = sc; best = it; }
                 }
                 picked.push(best);
@@ -1817,6 +2010,21 @@ const PANEL_HTML = `
           </div>
           <div class="nc_note">先让 AI 提取全书主要角色与别称，本地脚本再按前后字数优先抓取包含外貌、衣橱穿着、神态动作、原话台词与喜好的原文片段，分期总结成世界书条目。</div>
         </div>
+        <div class="nc_chunk_bar">
+          <div class="nc_row nc_chunk_custom">
+            <span class="nc_chunk_label">真实度增强</span>
+            <div class="menu_button" id="nc_do_rp_corpus"><i class="fa-solid fa-quote-left"></i> 注入原作语料示范</div>
+            <div class="menu_button" id="nc_do_rp_extract_places"><i class="fa-solid fa-map-location-dot"></i> AI 提取地点与势力</div>
+            <div class="menu_button" id="nc_do_rp_scan_places"><i class="fa-solid fa-landmark"></i> 批量生成地点风土</div>
+          </div>
+          <div id="nc_rp_place_chips" class="nc_row nc_char_chips"></div>
+          <div class="nc_row">
+            <label class="nc_inline_check"><input type="checkbox" class="nc_realism_check" data-realism="antiCliché"> 去AI翻译腔套话</label>
+            <label class="nc_inline_check"><input type="checkbox" class="nc_realism_check" data-realism="antiYesMan"> 拒绝无脑顺从</label>
+            <label class="nc_inline_check"><input type="checkbox" class="nc_realism_check" data-realism="hardCost"> 硬性代价与因果</label>
+          </div>
+          <div class="nc_note">勾选的真实度约束会在导入/导出角色卡时自动注入高权重尾注指令（Post-History）；「注入原作语料示范」零消耗从原文精选真实对白/环境/动作原段写入常驻世界书。</div>
+        </div>
         <label>角色卡名称</label>
         <input id="nc_rp_name" class="text_pole" placeholder="生成后可编辑">
         <label>核心设定（Description）</label>
@@ -1882,7 +2090,7 @@ let switching = false;
 function lockPanel(on) {
     $('#nc_project, #nc_file, #nc_backup_file, #nc_tools, #nc_chunk_mode, #nc_chunk_value, #nc_rp_mode, #nc_rp_entry_mode, #nc_rp_chapter_select, #nc_rp_version, #nc_rp_scan_stages').prop('disabled', on);
     $('#nc_panel textarea, #nc_direction, #nc_rp_target, #nc_rp_user_role, #nc_rp_name, #nc_rp_chapter_num, #nc_rp_scan_names, #nc_rp_scan_radius, .nc_lore_name, .nc_lore_keys').prop('readOnly', on);
-    $('#nc_panel .nc_lore_const, #nc_panel .nc_char_check').prop('disabled', on);
+    $('#nc_panel .nc_lore_const, #nc_panel .nc_char_check, #nc_panel .nc_place_check, #nc_panel .nc_realism_check').prop('disabled', on);
     $('#nc_panel .nc_body .menu_button, #nc_actions .menu_button').toggleClass('disabled', on);
 }
 
@@ -2111,6 +2319,30 @@ function renderRpCharChips(rp) {
     if (busy || switching) lockPanel(true);
 }
 
+function renderRpPlaceChips(rp) {
+    const list = rp.extractedPlaces || [];
+    const $box = $('#nc_rp_place_chips').empty();
+    if (!list.length) return;
+    const text = current?.source || '';
+    $box.html(list.map((c, i) => {
+        const hits = countAliasHits(text, c.aliases || [c.name]);
+        const aliasTip = (c.aliases || []).join(' / ');
+        return `<label class="nc_char_chip ${c.selected ? 'active' : ''}" title="${esc(aliasTip)}">
+            <input type="checkbox" class="nc_place_check" data-index="${i}" ${c.selected ? 'checked' : ''}>
+            <span>${esc(c.name)}</span>
+            <small>${hits}次</small>
+        </label>`;
+    }).join(''));
+    if (busy || switching) lockPanel(true);
+}
+
+function renderRpRealism(rp) {
+    const r = rp.realism || defaultRp().realism;
+    $('.nc_realism_check').each(function () {
+        this.checked = !!r[this.dataset.realism];
+    });
+}
+
 function renderRp() {
     const rp = current?.rp || defaultRp();
     $('#nc_rp_mode').val(rp.mode || 'world');
@@ -2128,6 +2360,8 @@ function renderRp() {
     renderRpChapters(rp);
     renderRpVersions(rp);
     renderRpCharChips(rp);
+    renderRpPlaceChips(rp);
+    renderRpRealism(rp);
     renderRpLorebook();
 }
 
@@ -2442,6 +2676,9 @@ function bindEvents() {
     $doc.on('click', '#nc_do_rp_extract_chars', extractRpCharacters);
     $doc.on('click', '#nc_do_rp_scan_batch', scanSelectedCharacters);
     $doc.on('click', '#nc_do_rp_scan', scanCharacterStages);
+    $doc.on('click', '#nc_do_rp_corpus', () => changeProject(buildStyleCorpusEntry));
+    $doc.on('click', '#nc_do_rp_extract_places', extractRpPlaces);
+    $doc.on('click', '#nc_do_rp_scan_places', scanSelectedPlaces);
     $doc.on('change', '.nc_char_check', function () {
         const i = Number(this.dataset.index);
         const item = current?.rp?.extractedChars?.[i];
@@ -2449,6 +2686,20 @@ function bindEvents() {
         item.selected = this.checked;
         $(this).closest('.nc_char_chip').toggleClass('active', item.selected);
         $('#nc_rp_scan_names').val((item.aliases || [item.name]).join(', '));
+        markDirty();
+    });
+    $doc.on('change', '.nc_place_check', function () {
+        const i = Number(this.dataset.index);
+        const item = current?.rp?.extractedPlaces?.[i];
+        if (!item) return;
+        item.selected = this.checked;
+        $(this).closest('.nc_char_chip').toggleClass('active', item.selected);
+        markDirty();
+    });
+    $doc.on('change', '.nc_realism_check', function () {
+        if (!current) return;
+        const rp = ensureRp(current);
+        rp.realism[this.dataset.realism] = this.checked;
         markDirty();
     });
     const RP_FIELD_MAP = {
