@@ -286,7 +286,9 @@ async function check(browser) {
         host.generateRawData = () => {};
         host.getRequestHeaders = () => ({ 'X-CSRF-Token': 'tok', 'Content-Type': 'application/json' });
         window.refreshedChars = 0;
+        window.refreshedWorlds = 0;
         host.getCharacters = async () => { window.refreshedChars++; };
+        host.updateWorldInfoList = async () => { window.refreshedWorlds++; };
         host.generateRaw = async ({ prompt }) => {
             if (prompt.includes('Character Card V2')) {
                 return '```json\n' + JSON.stringify({
@@ -327,6 +329,7 @@ async function check(browser) {
     const cardJson = JSON.parse(fs.readFileSync(await (await cardDl).path()).toString());
     assert.equal(cardJson.spec, 'chara_card_v2');
     assert.equal(cardJson.data.name, '长篇·剧情世界');
+    assert.equal(cardJson.data.extensions.world, '长篇·剧情世界_世界书');
     assert.equal(cardJson.data.character_book.entries.length, 2);
     assert.equal(cardJson.data.character_book.entries[0].constant, true);
     const loreDl = page.waitForEvent('download');
@@ -334,11 +337,23 @@ async function check(browser) {
     const loreJson = JSON.parse(fs.readFileSync(await (await loreDl).path()).toString());
     assert.equal(Object.keys(loreJson.entries).length, 2);
     assert.deepEqual(loreJson.entries['1'].key, ['主角', '阿明']);
-    // Direct import into SillyTavern succeeds when /api/characters/import returns 200
+    // Direct import into SillyTavern imports both lorebook (/api/worldinfo/edit) and character card (/api/characters/import)
+    const worldPayloads = [];
+    await page.route('**/api/worldinfo/edit', async route => {
+        worldPayloads.push(route.request().postDataJSON());
+        await route.fulfill({ status: 200, body: '{}' });
+    });
     await page.route('**/api/characters/import', route => route.fulfill({ status: 200, body: '{}' }));
     await click('#nc_rp_import');
     await idle();
     assert.equal(await page.evaluate(() => window.refreshedChars), 1);
+    assert.ok(await page.evaluate(() => window.refreshedWorlds >= 1));
+    assert.equal(worldPayloads.length, 1);
+    assert.equal(worldPayloads[0].name, '长篇·剧情世界_世界书');
+    assert.equal(Object.keys(worldPayloads[0].data.entries).length, 2);
+    await click('#nc_rp_import_lore');
+    await idle();
+    assert.equal(worldPayloads.length, 2);
     // Fallback download when direct import fails
     await page.unroute('**/api/characters/import');
     await page.route('**/api/characters/import', route => route.fulfill({ status: 500, body: 'err' }));

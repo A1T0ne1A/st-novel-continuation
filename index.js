@@ -849,9 +849,14 @@ async function generateOutline() {
 
 // ---------------------------------------------------------------- RP character card & lorebook
 
-function buildCharacterBook(title, entries) {
+function rpWorldName(p) {
+    const base = (p?.rp?.name || p?.title || 'novel').trim().replace(/[\\/:*?"<>|]/g, '_');
+    return `${base}_世界书`;
+}
+
+function buildCharacterBook(title, entries, bookName = `${title}_世界书`) {
     return {
-        name: `${title}·世界书`,
+        name: bookName,
         description: `由《${title}》故事档案自动生成`,
         scan_depth: 4,
         token_budget: 2048,
@@ -914,7 +919,9 @@ function buildCharaCardV2(p) {
         extensions: {},
     };
     if (rp.lorebook?.length) {
-        data.character_book = buildCharacterBook(p.title, rp.lorebook);
+        const worldName = rpWorldName(p);
+        data.character_book = buildCharacterBook(p.title, rp.lorebook, worldName);
+        data.extensions.world = worldName;
     }
     return {
         spec: 'chara_card_v2',
@@ -1046,6 +1053,32 @@ async function generateRpLorebook() {
     });
 }
 
+async function importLorebookToST({ fallbackDownload = true } = {}) {
+    const p = current;
+    if (!p) return notify('warning', '请先选择项目');
+    const list = p.rp?.lorebook || [];
+    if (!list.length) return notify('warning', '暂无世界书条目，请先生成或新增');
+    const name = rpWorldName(p);
+    const data = buildStandaloneLorebook(p);
+    try {
+        const headers = { 'Content-Type': 'application/json', ...(ctx().getRequestHeaders?.() || {}) };
+        const res = await fetch('/api/worldinfo/edit', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ name, data }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        await ctx().updateWorldInfoList?.();
+        if (fallbackDownload) notify('success', `世界书「${name}」已导入酒馆（共 ${list.length} 条）`);
+        return name;
+    } catch (e) {
+        if (!fallbackDownload) throw e;
+        download(`${name}.json`, JSON.stringify(data, null, 2), 'application/json');
+        notify('warning', `世界书直连导入失败（${e.message}），已自动下载 JSON，请在酒馆世界书面板手动导入`);
+        return '';
+    }
+}
+
 async function importCardToST() {
     const p = current;
     if (!p) return notify('warning', '请先选择项目');
@@ -1056,6 +1089,13 @@ async function importCardToST() {
     const card = buildCharaCardV2(p);
     const json = JSON.stringify(card, null, 2);
     const safeName = (card.data.name || p.title || 'character').replace(/[\\/:*?"<>|]/g, '_');
+    let worldImported = false;
+    if (rp.lorebook?.length) {
+        try {
+            await importLorebookToST({ fallbackDownload: false });
+            worldImported = true;
+        } catch { /* 角色卡仍继续导入，下面提示用户 */ }
+    }
     try {
         const headers = { ...(ctx().getRequestHeaders?.() || {}) };
         delete headers['Content-Type'];
@@ -1066,7 +1106,13 @@ async function importCardToST() {
         const res = await fetch('/api/characters/import', { method: 'POST', headers, body: form });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         await ctx().getCharacters?.();
-        notify('success', `角色卡「${card.data.name}」已导入到酒馆角色列表${card.data.character_book ? '（含世界书）' : ''}`);
+        await ctx().updateWorldInfoList?.();
+        const extra = worldImported
+            ? `，配套世界书「${rpWorldName(p)}」已自动导入并绑定`
+            : rp.lorebook?.length
+                ? '（世界书直连导入失败，请点「导出世界书」手动导入）'
+                : '';
+        notify('success', `角色卡「${card.data.name}」已导入到酒馆角色列表${extra}`);
     } catch (e) {
         download(`${safeName}_角色卡.json`, json, 'application/json');
         notify('warning', `直连导入失败（${e.message}），已自动下载 V2 角色卡 JSON，请在酒馆角色列表手动导入`);
@@ -1221,6 +1267,7 @@ const PANEL_HTML = `
             <div class="menu_button nc_primary" id="nc_do_rp_card"><i class="fa-solid fa-id-card"></i> 一键生成角色卡</div>
             <div class="menu_button" id="nc_do_rp_lore"><i class="fa-solid fa-book-atlas"></i> 生成世界书</div>
             <div class="menu_button" id="nc_rp_import"><i class="fa-solid fa-file-import"></i> 导入酒馆</div>
+            <div class="menu_button" id="nc_rp_import_lore"><i class="fa-solid fa-book-bookmark"></i> 导入世界书</div>
             <div class="menu_button" id="nc_rp_export_card"><i class="fa-solid fa-download"></i> 导出角色卡</div>
             <div class="menu_button" id="nc_rp_export_lore"><i class="fa-solid fa-download"></i> 导出世界书</div>
           </div>
@@ -1753,6 +1800,7 @@ function bindEvents() {
     $doc.on('click', '#nc_do_rp_card', generateRpCard);
     $doc.on('click', '#nc_do_rp_lore', generateRpLorebook);
     $doc.on('click', '#nc_rp_import', () => changeProject(importCardToST));
+    $doc.on('click', '#nc_rp_import_lore', () => changeProject(() => importLorebookToST()));
     $doc.on('click', '#nc_rp_export_card', () => {
         if (!current) return notify('warning', '请先选择项目');
         const rp = ensureRp(current);
