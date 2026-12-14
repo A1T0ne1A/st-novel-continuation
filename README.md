@@ -10,7 +10,13 @@
 SillyTavern/public/scripts/extensions/third-party/
 ```
 
-刷新 SillyTavern 页面。也可以把这个文件夹推到 git 仓库，在「扩展 → 安装扩展」里填仓库地址安装。
+刷新 SillyTavern 页面。
+
+或者在 SillyTavern 的「扩展 → 安装扩展」里填：
+
+```
+https://github.com/A1T0ne1A/st-novel-continuation
+```
 
 ## 使用
 
