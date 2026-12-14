@@ -417,6 +417,19 @@ async function check(browser) {
     await idle();
     assert.equal(await page.evaluate(() => window.scanPrompts.length), 3);
     assert.ok(await page.evaluate(() => scanPrompts[0].includes('白衣') && scanPrompts[0].includes('穿着与衣橱') && scanPrompts[1].includes('拔剑') && scanPrompts[2].includes('黑斗篷')));
+    // Entry point is currently chapter 10 -> only 前期 should be enabled, 中期 & 后期 auto-disabled
+    const stagesEarly = (await get('b')).rp.lorebook.filter(e => e.stageChar === '林清雪');
+    assert.equal(stagesEarly.length, 3);
+    assert.ok(stagesEarly[0].name.includes('前期') && stagesEarly[0].enabled === true);
+    assert.ok(stagesEarly[1].name.includes('中期') && stagesEarly[1].enabled === false);
+    assert.ok(stagesEarly[2].name.includes('后期') && stagesEarly[2].enabled === false);
+    // Switching entry point to end -> 后期 auto-enables, 前期 & 中期 auto-disable
+    await page.selectOption('#nc_rp_entry_mode', 'end');
+    await page.waitForFunction(() => $('#nc_save_status').text() === '已保存');
+    const stagesLate = (await get('b')).rp.lorebook.filter(e => e.stageChar === '林清雪');
+    assert.equal(stagesLate[0].enabled, false);
+    assert.equal(stagesLate[1].enabled, false);
+    assert.equal(stagesLate[2].enabled, true);
     // Realism enhancers: style corpus (local, zero AI), place scanner, and behavioral constraint injection
     await click('#nc_do_rp_corpus');
     await idle();

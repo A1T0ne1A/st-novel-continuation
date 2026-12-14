@@ -576,6 +576,9 @@ function isValidRp(rp) {
         && Array.isArray(e.keys) && e.keys.every(k => typeof k === 'string')
         && (e.constant === undefined || typeof e.constant === 'boolean')
         && (e.enabled === undefined || typeof e.enabled === 'boolean')
+        && (e.stageChar === undefined || typeof e.stageChar === 'string')
+        && (e.stageStart === undefined || Number.isSafeInteger(e.stageStart))
+        && (e.stageEnd === undefined || Number.isSafeInteger(e.stageEnd))
     );
     if (rp.lorebook !== undefined && !validLore(rp.lorebook)) return false;
     const validNamedList = list => Array.isArray(list) && list.every(c =>
@@ -1382,22 +1385,31 @@ function extractCharacterSnippets(p, aliases, { radius = 200, stages = 3, maxCha
 
     const escaped = cleanAliases.map(s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
     const re = new RegExp(escaped.join('|'), 'g');
+    const allHits = [];
+    let m;
+    while ((m = re.exec(text))) allHits.push([m.index, m.index + m[0].length]);
+    if (!allHits.length) return { totalHits: 0, stages: [] };
+
+    // 按该角色自身首次出场到末次出场的跨度划分阶段，避免中后期才登场的角色前期为空
+    const spanStart = Math.max(0, allHits[0][0] - radius);
+    const spanEnd = Math.min(text.length, allHits[allHits.length - 1][1] + radius);
+    const spanLen = Math.max(1, spanEnd - spanStart);
     const stageNames = stages === 1 ? ['全书汇总'] : stages === 2 ? ['前期', '后期'] : ['前期', '中期', '后期'];
-    const stageLen = Math.ceil(text.length / stages);
-    let totalHits = 0;
+    const stageLen = Math.ceil(spanLen / stages);
     const result = [];
 
     for (let s = 0; s < stages; s++) {
-        const sStart = s * stageLen;
-        const sEnd = Math.min(text.length, (s + 1) * stageLen);
-        const slice = text.slice(sStart, sEnd);
+        const sStart = spanStart + s * stageLen;
+        const sEnd = Math.min(spanEnd, sStart + stageLen);
+        const stageHits = allHits.filter(([a]) => a >= sStart && a < sEnd);
+        if (!stageHits.length) {
+            result.push({ label: stageNames[s], hits: 0, segments: 0, text: '', startPos: sStart, endPos: sEnd, chapterRange: '' });
+            continue;
+        }
         const intervals = [];
-        re.lastIndex = 0;
-        let m;
-        while ((m = re.exec(slice))) {
-            totalHits++;
-            const a = Math.max(0, m.index - radius);
-            const b = Math.min(slice.length, m.index + m[0].length + radius);
+        for (const [hStart, hEnd] of stageHits) {
+            const a = Math.max(sStart, hStart - radius);
+            const b = Math.min(sEnd, hEnd + radius);
             if (intervals.length && a <= intervals[intervals.length - 1][1] + 40) {
                 intervals[intervals.length - 1][1] = Math.max(intervals[intervals.length - 1][1], b);
                 intervals[intervals.length - 1][2]++;
@@ -1405,11 +1417,6 @@ function extractCharacterSnippets(p, aliases, { radius = 200, stages = 3, maxCha
                 intervals.push([a, b, 1]);
             }
         }
-        if (!intervals.length) {
-            result.push({ label: stageNames[s], hits: 0, segments: 0, text: '' });
-            continue;
-        }
-        // 超出单阶段上限时，按时间分桶并在每桶中优先挑选包含穿着/外貌/神态/动作/台词细节的高分片段
         const estAvg = intervals.reduce((n, [a, b]) => n + (b - a), 0) / intervals.length;
         const maxCount = Math.max(1, Math.floor(maxCharsPerStage / Math.max(200, estAvg + 30)));
         const picked = [];
@@ -1423,7 +1430,7 @@ function extractCharacterSnippets(p, aliases, { radius = 200, stages = 3, maxCha
                 let bestScore = -1;
                 for (let j = lo; j < hi; j++) {
                     const it = intervals[j];
-                    const sc = scorer(slice.slice(it[0], it[1])) * 3 + it[2];
+                    const sc = scorer(text.slice(it[0], it[1])) * 3 + it[2];
                     if (sc > bestScore) { bestScore = sc; best = it; }
                 }
                 picked.push(best);
@@ -1432,17 +1439,27 @@ function extractCharacterSnippets(p, aliases, { radius = 200, stages = 3, maxCha
         const parts = [];
         let used = 0;
         for (const [a, b] of picked) {
-            const chunk = slice.slice(a, b).trim();
-            const chTitle = chapterTitleAt(chapters, sStart + a);
+            const chunk = text.slice(a, b).trim();
+            const chTitle = chapterTitleAt(chapters, a);
             const block = `【${chTitle || stageNames[s]}】\n${chunk}`;
             if (used + block.length > maxCharsPerStage && parts.length) break;
             parts.push(block);
             used += block.length + 2;
         }
-        const stageHits = intervals.reduce((n, it) => n + it[2], 0);
-        result.push({ label: stageNames[s], hits: stageHits, segments: parts.length, text: parts.join('\n\n') });
+        const firstCh = shortChapterLabel(chapterTitleAt(chapters, stageHits[0][0]));
+        const lastCh = shortChapterLabel(chapterTitleAt(chapters, stageHits[stageHits.length - 1][0]));
+        const chapterRange = firstCh && lastCh ? (firstCh === lastCh ? firstCh : `${firstCh}~${lastCh}`) : '';
+        result.push({
+            label: stageNames[s],
+            hits: stageHits.length,
+            segments: parts.length,
+            text: parts.join('\n\n'),
+            startPos: stageHits[0][0],
+            endPos: stageHits[stageHits.length - 1][1],
+            chapterRange,
+        });
     }
-    return { totalHits, stages: result };
+    return { totalHits: allHits.length, stages: result };
 }
 
 async function extractRpCharacters() {
@@ -1496,12 +1513,25 @@ async function runCharStageScan(p, charList, { radius, stages }) {
                 stageLabel: st.label,
                 snippets: st.text,
             }), { responseLength: Math.min(4096, Math.max(1536, s.utilityResponseTokens)) });
-            const entryName = `${mainName}·${st.label}`;
-            const keys = [...new Set([...aliases, entryName, `${mainName}${st.label}`])];
-            mergeLoreEntries(rp, [{ name: entryName, keys, content, constant: false, enabled: true }]);
+            const entryName = `${mainName}·${st.label}${st.chapterRange ? `（${st.chapterRange}）` : ''}`;
+            const keys = [...new Set([...aliases, `${mainName}·${st.label}`, `${mainName}${st.label}`])];
+            mergeLoreEntries(rp, [{
+                name: entryName,
+                keys,
+                content,
+                constant: false,
+                enabled: true,
+                stageChar: mainName,
+                stageStart: st.startPos,
+                stageEnd: st.endPos,
+            }]);
             totalAdded++;
             renderRpLorebook();
             await saveNow();
+        }
+        if (activeStages.length) {
+            disableCoarserCharEntries(rp, mainName, aliases);
+            syncLorebookStages(p);
         }
     }
     if (totalAdded) {
@@ -1636,22 +1666,80 @@ async function generateRpCard() {
 
 function mergeLoreEntries(rp, rawList) {
     if (!Array.isArray(rawList) || !rawList.length) return 0;
-    const incoming = rawList.map((e, i) => ({
-        name: String(e?.name || e?.comment || `补充条目 ${i + 1}`).trim(),
-        keys: Array.isArray(e?.keys)
-            ? e.keys.map(k => String(k || '').trim()).filter(Boolean)
-            : String(e?.keys || '').split(/[,，、]/).map(k => k.trim()).filter(Boolean),
-        content: String(e?.content || '').trim(),
-        constant: !!e?.constant,
-        enabled: e?.enabled !== false,
-    })).filter(e => e.content);
-    let added = 0;
+    const incoming = rawList.map((e, i) => {
+        const item = {
+            name: String(e?.name || e?.comment || `补充条目 ${i + 1}`).trim(),
+            keys: Array.isArray(e?.keys)
+                ? e.keys.map(k => String(k || '').trim()).filter(Boolean)
+                : String(e?.keys || '').split(/[,，、]/).map(k => k.trim()).filter(Boolean),
+            content: String(e?.content || '').trim(),
+            constant: !!e?.constant,
+            enabled: e?.enabled !== false,
+        };
+        if (typeof e?.stageChar === 'string') item.stageChar = e.stageChar;
+        if (Number.isSafeInteger(e?.stageStart)) item.stageStart = e.stageStart;
+        if (Number.isSafeInteger(e?.stageEnd)) item.stageEnd = e.stageEnd;
+        return item;
+    }).filter(e => e.content);
     for (const item of incoming) {
-        const idx = rp.lorebook.findIndex(x => x.name === item.name);
+        const basePrefix = item.stageChar ? item.name.replace(/（[^）]*）$/, '') : '';
+        const idx = rp.lorebook.findIndex(x => x.name === item.name
+            || (basePrefix && x.stageChar === item.stageChar && x.name.replace(/（[^）]*）$/, '') === basePrefix));
         if (idx >= 0) rp.lorebook[idx] = item;
-        else { rp.lorebook.push(item); added++; }
+        else rp.lorebook.push(item);
     }
     return incoming.length;
+}
+
+function disableCoarserCharEntries(rp, mainName, aliases) {
+    const aliasSet = new Set([mainName, ...(aliases || [])].filter(Boolean));
+    for (const entry of rp.lorebook) {
+        if (entry.stageChar === mainName) continue;
+        if (entry.name === mainName
+            || entry.name === `${mainName}·深度人设`
+            || aliasSet.has(entry.name)) {
+            entry.enabled = false;
+        }
+    }
+}
+
+function entryPositionForProject(p) {
+    const rp = p?.rp;
+    const { chapters } = sourceIndex(p);
+    if (Number.isSafeInteger(rp?.entryChapter) && rp.entryChapter >= 0 && rp.entryChapter < chapters.length) {
+        return chapters[rp.entryChapter].end;
+    }
+    return (p?.source || '').length;
+}
+
+function syncLorebookStages(p) {
+    const rp = p?.rp;
+    if (!rp?.lorebook?.length) return;
+    const entryPos = entryPositionForProject(p);
+    const byChar = new Map();
+    for (const e of rp.lorebook) {
+        if (e.stageChar && Number.isSafeInteger(e.stageStart) && Number.isSafeInteger(e.stageEnd)) {
+            if (!byChar.has(e.stageChar)) byChar.set(e.stageChar, []);
+            byChar.get(e.stageChar).push(e);
+        }
+    }
+    for (const list of byChar.values()) {
+        if (list.length <= 1) continue;
+        list.sort((a, b) => a.stageStart - b.stageStart);
+        let active = list[0];
+        for (const e of list) {
+            if (e.stageStart <= entryPos) active = e;
+        }
+        for (const e of list) {
+            e.enabled = (e === active);
+        }
+    }
+}
+
+function shortChapterLabel(title) {
+    if (!title) return '';
+    const m = title.match(/^(第[0-9零一二三四五六七八九十百千万两〇]+[章回节卷集部篇]|Chapter\s*\d+|序章|楔子|引子|尾声|番外)/i);
+    return m ? m[1] : title.slice(0, 10);
 }
 
 async function enhanceRp(kind) {
@@ -2090,7 +2178,7 @@ let switching = false;
 function lockPanel(on) {
     $('#nc_project, #nc_file, #nc_backup_file, #nc_tools, #nc_chunk_mode, #nc_chunk_value, #nc_rp_mode, #nc_rp_entry_mode, #nc_rp_chapter_select, #nc_rp_version, #nc_rp_scan_stages').prop('disabled', on);
     $('#nc_panel textarea, #nc_direction, #nc_rp_target, #nc_rp_user_role, #nc_rp_name, #nc_rp_chapter_num, #nc_rp_scan_names, #nc_rp_scan_radius, .nc_lore_name, .nc_lore_keys').prop('readOnly', on);
-    $('#nc_panel .nc_lore_const, #nc_panel .nc_char_check, #nc_panel .nc_place_check, #nc_panel .nc_realism_check').prop('disabled', on);
+    $('#nc_panel .nc_lore_const, #nc_panel .nc_lore_enabled, #nc_panel .nc_char_check, #nc_panel .nc_place_check, #nc_panel .nc_realism_check').prop('disabled', on);
     $('#nc_panel .nc_body .menu_button, #nc_actions .menu_button').toggleClass('disabled', on);
 }
 
@@ -2249,22 +2337,31 @@ function renderContinuations(openIndex = current?.continuations.length - 1) {
     if (row) mountEditor(row);
 }
 
+function loreSummaryHtml(e, i) {
+    const on = e.enabled !== false;
+    return `${on ? '✓ ' : '○ '}${e.constant ? '★ ' : ''}${i + 1}. ${esc(e.name || '未命名条目')}${on ? '' : ' <small>[已停用]</small>'} <small>${esc((e.keys || []).join(' / '))}</small>`;
+}
+
 function renderRpLorebook() {
     const list = current?.rp?.lorebook || [];
-    $('#nc_rp_lore_stats').text(list.length ? `（${list.length} 条）` : '（未生成）');
+    const activeCount = list.filter(e => e.enabled !== false).length;
+    $('#nc_rp_lore_stats').text(list.length ? `（启用 ${activeCount}/${list.length} 条）` : '（未生成）');
     if (!list.length) {
         $('#nc_rp_lore_list').html('<div class="nc_note">点击「生成世界书」自动拆分人物/设定/伏笔，或点「新增条目」手动添加。</div>');
         return;
     }
     $('#nc_rp_lore_list').html(list.map((e, i) => `
-      <details class="nc_item_block done nc_lore_item" data-index="${i}">
-        <summary>${e.constant ? '★ ' : ''}${i + 1}. ${esc(e.name || '未命名条目')} <small>${esc((e.keys || []).join(' / '))}</small></summary>
+      <details class="nc_item_block ${e.enabled !== false ? 'done' : 'nc_lore_disabled'} nc_lore_item" data-index="${i}">
+        <summary>${loreSummaryHtml(e, i)}</summary>
         <div class="nc_lore_editor">
           <div class="nc_row">
             <input class="text_pole nc_lore_name" data-index="${i}" value="${esc(e.name)}" placeholder="条目名称">
             <input class="text_pole nc_lore_keys" data-index="${i}" value="${esc((e.keys || []).join(', '))}" placeholder="触发关键词（逗号分隔）">
           </div>
-          <label class="nc_inline_check"><input type="checkbox" class="nc_lore_const" data-index="${i}" ${e.constant ? 'checked' : ''}> 常驻触发（无需关键词）</label>
+          <div class="nc_row">
+            <label class="nc_inline_check"><input type="checkbox" class="nc_lore_enabled" data-index="${i}" ${e.enabled !== false ? 'checked' : ''}> 启用此条目</label>
+            <label class="nc_inline_check"><input type="checkbox" class="nc_lore_const" data-index="${i}" ${e.constant ? 'checked' : ''}> 常驻触发（无需关键词）</label>
+          </div>
           <textarea class="text_pole nc_lore_content" data-index="${i}" rows="4">${esc(e.content)}</textarea>
           <div class="nc_row">
             <div class="menu_button nc_lore_del" data-index="${i}">删除条目</div>
@@ -2614,7 +2711,9 @@ function bindEvents() {
         } else {
             rp.entryChapter = -1;
         }
+        syncLorebookStages(current);
         renderRpChapters(rp);
+        renderRpLorebook();
         markDirty();
     });
     $doc.on('change', '#nc_rp_chapter_select', function () {
@@ -2624,6 +2723,8 @@ function bindEvents() {
         const rp = ensureRp(current);
         rp.entryChapter = idx;
         $('#nc_rp_chapter_num').val(idx + 1);
+        syncLorebookStages(current);
+        renderRpLorebook();
         markDirty();
     });
     $doc.on('change input', '#nc_rp_chapter_num', function () {
@@ -2634,6 +2735,8 @@ function bindEvents() {
         const rp = ensureRp(current);
         rp.entryChapter = n - 1;
         $('#nc_rp_chapter_select').val(String(n - 1));
+        syncLorebookStages(current);
+        renderRpLorebook();
         markDirty();
     });
     $doc.on('change', '#nc_rp_version', function () {
@@ -2754,7 +2857,7 @@ function bindEvents() {
         $('#nc_rp_lore_list details').last().prop('open', true);
         markDirty();
     });
-    $doc.on('input change', '.nc_lore_name, .nc_lore_keys, .nc_lore_content, .nc_lore_const', function () {
+    $doc.on('input change', '.nc_lore_name, .nc_lore_keys, .nc_lore_content, .nc_lore_const, .nc_lore_enabled', function () {
         const i = Number(this.dataset.index);
         const item = current?.rp?.lorebook?.[i];
         if (!item) return;
@@ -2762,8 +2865,13 @@ function bindEvents() {
         else if (this.classList.contains('nc_lore_keys')) item.keys = this.value.split(/[,，、]/).map(k => k.trim()).filter(Boolean);
         else if (this.classList.contains('nc_lore_content')) item.content = this.value;
         else if (this.classList.contains('nc_lore_const')) item.constant = this.checked;
+        else if (this.classList.contains('nc_lore_enabled')) item.enabled = this.checked;
         const row = $(this).closest('details');
-        row.children('summary').html(`${item.constant ? '★ ' : ''}${i + 1}. ${esc(item.name || '未命名条目')} <small>${esc((item.keys || []).join(' / '))}</small>`);
+        row.toggleClass('done', item.enabled !== false).toggleClass('nc_lore_disabled', item.enabled === false);
+        row.children('summary').html(loreSummaryHtml(item, i));
+        const list = current?.rp?.lorebook || [];
+        const activeCount = list.filter(e => e.enabled !== false).length;
+        $('#nc_rp_lore_stats').text(`（启用 ${activeCount}/${list.length} 条）`);
         markDirty();
     });
     $doc.on('click', '.nc_lore_del', function () {

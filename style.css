@@ -353,6 +353,11 @@
     opacity: 1;
 }
 
+#nc_panel .nc_item_block.nc_lore_disabled summary {
+    opacity: 0.5;
+    text-decoration: line-through;
+}
+
 #nc_panel .nc_chapter {
     border: 1px solid var(--SmartThemeBorderColor, #555);
     border-radius: 6px;
