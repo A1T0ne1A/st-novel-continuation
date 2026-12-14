@@ -16,14 +16,14 @@ const DB_NAME = 'st_novel_continuation';
 const STORE = 'projects';
 
 const DEFAULT_SETTINGS = {
-    chunkChars: 12000,          // 分段摘要时每段原文的最大字数
-    summaryLength: 400,         // 每段摘要的目标字数
+    chunkChars: 60000,          // 分段摘要时每段原文的最大字数
+    summaryLength: 1000,        // 每段摘要的目标字数
     recentTextChars: 6000,      // 续写时直接贴给模型的最近正文字数
     summaryBudgetChars: 6000,   // 续写时附带的前情摘要最大字数
     bibleInputChars: 40000,     // 生成档案时单次输入摘要的上限，超了先分层压缩
     targetChapterLength: 3000,  // 每章目标字数
     responseTokens: 4096,       // 续写单次回复的最大 token
-    utilityResponseTokens: 1500,// 摘要 / 档案等辅助任务的最大 token
+    utilityResponseTokens: 3072,// 摘要 / 档案等辅助任务的最大 token
     lastProjectId: null,
     systemPrompt: `你是一位经验丰富的网络小说作者，现在接手一部原作者断更（"太监"）的小说，负责把它续写下去。
 要求：
@@ -364,6 +364,44 @@ function buildChunks(text, maxChars, chapters = splitChapters(text)) {
     }));
 }
 
+const MIN_CHUNK_CHARS = 2000;
+
+function recommendSummaryParams(chunkChars) {
+    const summaryLength = Math.min(2500, Math.max(400, Math.round((Math.sqrt(chunkChars) * 4) / 50) * 50));
+    const utilityResponseTokens = Math.min(8192, Math.max(1536, Math.ceil((summaryLength * 3) / 256) * 256));
+    return { summaryLength, utilityResponseTokens };
+}
+
+function syncSummaryParams(chunkChars) {
+    const s = settings();
+    const { summaryLength, utilityResponseTokens } = recommendSummaryParams(chunkChars);
+    s.summaryLength = summaryLength;
+    s.utilityResponseTokens = utilityResponseTokens;
+    fillSettingsUI();
+    saveSettings();
+}
+
+function calcChunkCharsForCount(p, targetCount) {
+    if (!Number.isSafeInteger(targetCount) || targetCount < 1) throw new Error('目标段数无效');
+    const text = p?.source || '';
+    if (!text.length) return settings().chunkChars;
+    const { chapters } = sourceIndex(p);
+    const maxLen = Math.max(MIN_CHUNK_CHARS, text.length);
+    if (targetCount === 1) return maxLen;
+    let lo = Math.max(MIN_CHUNK_CHARS, Math.ceil(text.length / targetCount));
+    let hi = maxLen;
+    if (buildChunks(text, lo, chapters).length <= targetCount) {
+        return Math.min(maxLen, Math.ceil(lo / 1000) * 1000);
+    }
+    while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (buildChunks(text, mid, chapters).length <= targetCount) hi = mid;
+        else lo = mid + 1;
+    }
+    const rounded = Math.min(maxLen, Math.ceil(lo / 1000) * 1000);
+    return buildChunks(text, rounded, chapters).length <= targetCount ? rounded : lo;
+}
+
 // ---------------------------------------------------------------- generation
 
 let abortFlag = false;
@@ -455,18 +493,37 @@ function replaceSource(p, text, append) {
     p.summaries.length = Math.min(keep, p.summaries.length);
 }
 
+async function applyChunkChars(nextChars, { updateDefault = false } = {}) {
+    if (!Number.isSafeInteger(nextChars) || nextChars < MIN_CHUNK_CHARS) {
+        return notify('warning', `每段字数至少 ${MIN_CHUNK_CHARS} 字`);
+    }
+    if (!current) {
+        if (updateDefault) {
+            settings().chunkChars = nextChars;
+            syncSummaryParams(nextChars);
+        }
+        renderChunkControls();
+        return;
+    }
+    if (current.chunkChars !== nextChars && current.summaries.some(x => x?.text)) {
+        if (!(await confirmPopup('修改分段会清空当前项目已有分段摘要，确定继续吗？'))) {
+            renderChunkControls();
+            return;
+        }
+        current.summaries = [];
+    }
+    current.chunkChars = nextChars;
+    if (updateDefault) settings().chunkChars = nextChars;
+    syncSummaryParams(nextChars);
+    renderSummaries();
+    await saveNow();
+}
+
 async function summarizeOriginal() {
     const p = current;
     if (!p?.source) return notify('warning', '请先导入原文');
     const s = settings();
     await runTask('分段摘要', async () => {
-        if (p.chunkChars !== s.chunkChars) {
-            if (p.summaries.length && !(await confirmPopup('分段字数已改变，清空现有摘要重新开始吗？'))) return;
-            p.summaries = [];
-            p.chunkChars = s.chunkChars;
-            renderSummaries();
-            await saveNow();
-        }
         const chunks = getChunks(p);
         let done = p.summaries.filter(x => x?.text).length;
         for (let i = 0; i < chunks.length; i++) {
@@ -534,7 +591,7 @@ async function buildBible() {
     await runTask('生成故事档案', async () => {
         const merged = await compressToLimit(p.title, sums, settings().bibleInputChars);
         setProgress('生成故事档案…');
-        p.bible = await callModel(PROMPTS.bible(p.title, merged), { responseLength: settings().utilityResponseTokens * 2 });
+        p.bible = await callModel(PROMPTS.bible(p.title, merged), { responseLength: Math.min(8192, settings().utilityResponseTokens * 2) });
         $('#nc_bible').val(p.bible);
         await saveNow();
         notify('success', '故事档案已生成，可手动修改');
@@ -652,7 +709,8 @@ async function continueChapter({ replaceIndex = null } = {}) {
 
 function summarizeChapter(c) {
     const s = settings();
-    return callModel(PROMPTS.continuationSummary(current.title, c.text, Math.round(s.summaryLength / 2)), {
+    const targetLen = Math.min(400, Math.max(150, Math.round(s.summaryLength / 2)));
+    return callModel(PROMPTS.continuationSummary(current.title, c.text, targetLen), {
         responseLength: s.utilityResponseTokens,
     });
 }
@@ -668,7 +726,7 @@ async function generateOutline() {
         setProgress('生成后续大纲…');
         const recent = recentSummaries(p, settings().summaryBudgetChars) || recentText(p, 6000);
         const outline = await callModel(PROMPTS.outline(p.title, p.bible, recent, n), {
-            responseLength: settings().utilityResponseTokens * 2,
+            responseLength: Math.min(8192, settings().utilityResponseTokens * 2),
         });
         p.outline = outline;
         $('#nc_outline').val(p.outline);
@@ -761,6 +819,24 @@ const PANEL_HTML = `
       </div>
 
       <div class="nc_page" data-page="analysis" style="display:none">
+        <div class="nc_chunk_bar">
+          <div class="nc_row nc_chunk_presets">
+            <span class="nc_chunk_label">分段预设</span>
+            <div class="menu_button nc_preset" data-chunk-chars="20000">2万字</div>
+            <div class="menu_button nc_preset" data-chunk-chars="60000">6万字</div>
+            <div class="menu_button nc_preset" data-chunk-chars="150000">15万字</div>
+            <div class="menu_button nc_preset" data-chunk-chars="300000">30万字</div>
+          </div>
+          <div class="nc_row nc_chunk_custom">
+            <select id="nc_chunk_mode" class="text_pole" aria-label="分段方式">
+              <option value="chars">按每段字数</option>
+              <option value="count">按目标段数</option>
+            </select>
+            <input type="number" id="nc_chunk_value" class="text_pole" min="2000" step="1000" aria-label="分段数值">
+            <div class="menu_button" id="nc_apply_chunk">应用分段</div>
+          </div>
+          <div id="nc_chunk_info" class="nc_note"></div>
+        </div>
         <div class="nc_row">
           <div class="menu_button" id="nc_do_summary"><i class="fa-solid fa-list-ol"></i> 分段摘要</div>
           <div class="menu_button" id="nc_do_bible"><i class="fa-solid fa-book"></i> 生成故事档案</div>
@@ -825,7 +901,7 @@ const SETTINGS_HTML = `
 let switching = false;
 
 function lockPanel(on) {
-    $('#nc_project, #nc_file, #nc_backup_file, #nc_tools').prop('disabled', on);
+    $('#nc_project, #nc_file, #nc_backup_file, #nc_tools, #nc_chunk_mode, #nc_chunk_value').prop('disabled', on);
     $('#nc_panel textarea, #nc_direction').prop('readOnly', on);
     $('#nc_panel .nc_body .menu_button, #nc_actions .menu_button').toggleClass('disabled', on);
 }
@@ -910,7 +986,26 @@ function summaryRow(chunk, i) {
     </details>`;
 }
 
+function renderChunkControls() {
+    const s = settings();
+    const chars = current?.chunkChars || s.chunkChars;
+    const count = current ? getChunks(current).length : 0;
+    const mode = $('#nc_chunk_mode').val() || 'chars';
+    $('.nc_preset').each(function () {
+        $(this).toggleClass('nc_primary', Number(this.dataset.chunkChars) === chars);
+    });
+    if (mode === 'count') {
+        $('#nc_chunk_value').attr({ min: 1, step: 1 }).val(count || 10);
+    } else {
+        $('#nc_chunk_value').attr({ min: MIN_CHUNK_CHARS, step: 1000 }).val(chars);
+    }
+    $('#nc_chunk_info').text(current
+        ? `当前：每段 ${chars.toLocaleString()} 字，共 ${count} 段（同步摘要约 ${s.summaryLength} 字 / 上限 ${s.utilityResponseTokens} token）`
+        : `默认：每段 ${chars.toLocaleString()} 字（摘要约 ${s.summaryLength} 字 / 上限 ${s.utilityResponseTokens} token）`);
+}
+
 function renderSummaries() {
+    renderChunkControls();
     if (!current) { $('#nc_summaries').empty(); $('#nc_sum_progress').text(''); return; }
     const chunks = getChunks(current);
     const done = current.summaries.filter(x => x?.text).length;
@@ -1133,6 +1228,23 @@ function bindEvents() {
         markDirty();
     });
 
+    $doc.on('change', '#nc_chunk_mode', renderChunkControls);
+    $doc.on('click', '.nc_preset', function () {
+        const chars = Number(this.dataset.chunkChars);
+        changeProject(() => applyChunkChars(chars, { updateDefault: true }));
+    });
+    $doc.on('click', '#nc_apply_chunk', () => changeProject(async () => {
+        const mode = $('#nc_chunk_mode').val();
+        const value = document.getElementById('nc_chunk_value').valueAsNumber;
+        if (mode === 'count') {
+            if (!current?.source) return notify('warning', '请先导入原文');
+            if (!Number.isSafeInteger(value) || value < 1) return notify('warning', '请输入正整数段数');
+            await applyChunkChars(calcChunkCharsForCount(current, value));
+        } else {
+            await applyChunkChars(value, { updateDefault: true });
+        }
+    }));
+
     $doc.on('click', '#nc_do_summary', summarizeOriginal);
     $doc.on('click', '#nc_do_bible', buildBible);
     $doc.on('click', '#nc_do_style', analyzeStyle);
@@ -1190,7 +1302,9 @@ function bindEvents() {
             return;
         }
         settings()[key] = value;
-        saveSettings();
+        if (key === 'chunkChars') syncSummaryParams(value);
+        else saveSettings();
+        if (key === 'chunkChars' || key === 'summaryLength' || key === 'utilityResponseTokens') renderChunkControls();
     });
 
     $doc.on('click', '#nc_reset_prompt', () => {

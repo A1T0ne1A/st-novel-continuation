@@ -227,20 +227,39 @@ async function check(browser) {
     await page.selectOption('#nc_project', 'b');
     await idle();
     assert.equal((await get(copyId)).bible, '暂未写入');
-    await page.evaluate(() => {
+    assert.equal(await page.evaluate(() => host.extensionSettings.novel_continuation.chunkChars), 60000);
+    assert.equal(await page.evaluate(() => host.extensionSettings.novel_continuation.summaryLength), 1000);
+    assert.equal(await page.evaluate(() => host.extensionSettings.novel_continuation.utilityResponseTokens), 3072);
+    // Migrated 1M-char book 'b' starts at legacy 12,000 chars (100 chunks); switching preset to 15万字 drops it to ~7 chunks and syncs params.
+    assert.equal(await page.locator('#nc_summaries .nc_item_block').count(), 100);
+    await click('.nc_preset[data-chunk-chars="150000"]');
+    await idle();
+    assert.equal((await get('b')).chunkChars, 150000);
+    assert.ok(await page.locator('#nc_summaries .nc_item_block').count() <= 8);
+    assert.equal(await page.evaluate(() => host.extensionSettings.novel_continuation.summaryLength), 1550);
+    assert.equal(await page.evaluate(() => host.extensionSettings.novel_continuation.utilityResponseTokens), 4864);
+    // Switch to target-count mode: split 1M-char book into 10 chunks and sync summary params.
+    await page.selectOption('#nc_chunk_mode', 'count');
+    await page.fill('#nc_chunk_value', '10');
+    await click('#nc_apply_chunk');
+    await idle();
+    assert.equal(await page.locator('#nc_summaries .nc_item_block').count(), 10);
+    const syncedTokens = await page.evaluate(() => host.extensionSettings.novel_continuation.utilityResponseTokens);
+    assert.ok(syncedTokens >= 3072);
+    await page.evaluate(expectedTokens => {
         window.writes.length = 0;
         window.prompts.length = 0;
         delete host.generateRawData;
         host.generateRaw = async function (prompt, api, instruct, loud, system, length) {
-            if (typeof prompt !== 'string' || length !== 1500) throw new Error('错误的旧版调用参数');
+            if (typeof prompt !== 'string' || length !== expectedTokens) throw new Error('错误的旧版调用参数');
             prompts.push(prompt.slice(-20));
-            return '摘'.repeat(100);
+            return '摘'.repeat(800);
         };
-    });
+    }, syncedTokens);
     await click('#nc_do_summary');
     await idle();
     const total = (await get('b')).summaries.length;
-    assert.equal(total, 100);
+    assert.equal(total, 10);
     assert.equal(await page.evaluate(() => writes.filter(t => t === 'sources').length), 0);
     await click('#nc_do_summary');
     await idle();
@@ -259,7 +278,7 @@ async function check(browser) {
     await idle();
     assert.ok(await page.evaluate(() => mergedLength <= 5000));
     assert.equal(await value('#nc_bible'), '压缩后生成的档案');
-    console.log('PASS 1M characters, 100 summaries, legacy API, resume, bounded compression');
+    console.log('PASS 1M characters, chunk presets & target count, param sync, legacy API, resume, bounded compression');
     for (const [name, buffer] of [['UTF8', Buffer.from('中文')], ['GBK', Buffer.from([0xd6, 0xd0, 0xce, 0xc4])]]) {
         await page.setInputFiles('#nc_file', { name: name + '.txt', mimeType: 'text/plain', buffer });
         await idle();
@@ -282,6 +301,9 @@ async function check(browser) {
     assert.equal(await page.locator('#nc_project option').count(), 1);
     console.log('PASS empty shelf and file chooser restore');
     await click('#nc_close');
+    await page.fill('[data-nc-setting="chunkChars"]', '20000');
+    assert.equal(await page.evaluate(() => host.extensionSettings.novel_continuation.summaryLength), 550);
+    assert.equal(await page.evaluate(() => host.extensionSettings.novel_continuation.utilityResponseTokens), 1792);
     await page.fill('[data-nc-setting="summaryBudgetChars"]', '0');
     assert.equal(await page.evaluate(() => host.extensionSettings.novel_continuation.summaryBudgetChars), 0);
     assert.deepEqual(errors, []);

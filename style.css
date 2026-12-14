@@ -197,6 +197,35 @@
     margin: 4px 0;
 }
 
+#nc_panel .nc_chunk_bar {
+    border: 1px solid var(--SmartThemeBorderColor, #555);
+    border-radius: 6px;
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+#nc_panel .nc_chunk_presets,
+#nc_panel .nc_chunk_custom {
+    align-items: center;
+    margin: 0;
+}
+
+#nc_panel .nc_chunk_label {
+    font-size: 0.9em;
+    opacity: 0.85;
+    white-space: nowrap;
+}
+
+#nc_panel #nc_chunk_mode,
+#nc_panel #nc_chunk_value {
+    width: auto;
+    flex: 1 1 110px;
+    min-width: 0;
+    margin: 0;
+}
+
 #nc_panel .nc_note,
 #nc_empty {
     opacity: 0.75;
@@ -301,7 +330,7 @@
         padding: 10px 10px 24px;
     }
     #nc_panel .menu_button, #nc_panel .nc_tab, #nc_panel #nc_project,
-    #nc_panel summary, #nc_direction {
+    #nc_panel summary, #nc_direction, #nc_panel #nc_chunk_mode, #nc_panel #nc_chunk_value {
         min-height: 44px;
         box-sizing: border-box;
         touch-action: manipulation;
