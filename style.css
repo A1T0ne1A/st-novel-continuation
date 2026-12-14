@@ -149,13 +149,15 @@
 
 #nc_panel .nc_tabs {
     display: flex;
+    flex-wrap: wrap;
     border-bottom: 1px solid var(--SmartThemeBorderColor, #555);
 }
 
 #nc_panel .nc_tab {
-    padding: 8px 18px;
+    padding: 8px 16px;
     cursor: pointer;
     opacity: 0.65;
+    white-space: nowrap;
     border-bottom: 2px solid transparent;
 }
 
@@ -219,11 +221,41 @@
 }
 
 #nc_panel #nc_chunk_mode,
-#nc_panel #nc_chunk_value {
+#nc_panel #nc_chunk_value,
+#nc_panel #nc_rp_mode,
+#nc_panel #nc_rp_target,
+#nc_panel .nc_lore_name,
+#nc_panel .nc_lore_keys {
     width: auto;
     flex: 1 1 110px;
     min-width: 0;
     margin: 0;
+}
+
+#nc_panel .nc_rp_extra,
+#nc_panel .nc_lore_editor {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 6px 0;
+}
+
+#nc_panel .nc_rp_lore_head {
+    align-items: center;
+    justify-content: space-between;
+}
+
+#nc_panel .nc_rp_lore_head label {
+    margin: 0;
+}
+
+#nc_panel .nc_inline_check {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin: 2px 0;
+    font-weight: normal;
+    cursor: pointer;
 }
 
 #nc_panel .nc_note,
@@ -330,7 +362,8 @@
         padding: 10px 10px 24px;
     }
     #nc_panel .menu_button, #nc_panel .nc_tab, #nc_panel #nc_project,
-    #nc_panel summary, #nc_direction, #nc_panel #nc_chunk_mode, #nc_panel #nc_chunk_value {
+    #nc_panel summary, #nc_direction, #nc_panel #nc_chunk_mode, #nc_panel #nc_chunk_value,
+    #nc_panel #nc_rp_mode, #nc_panel #nc_rp_target, #nc_panel #nc_rp_user_role, #nc_panel #nc_rp_name {
         min-height: 44px;
         box-sizing: border-box;
         touch-action: manipulation;
@@ -343,12 +376,14 @@
         min-width: 44px;
         padding: 5px 8px;
     }
-    #nc_panel .nc_tab, #nc_panel .nc_row .menu_button {
+    #nc_panel .nc_row .menu_button {
         flex: 1 0 auto;
     }
     #nc_panel .nc_tab {
-        font-size: 14px;
-        padding: 4px;
+        flex: 1 1 auto;
+        min-width: 0;
+        font-size: 13px;
+        padding: 4px 6px;
     }
     #nc_panel summary {
         padding: 10px 2px;

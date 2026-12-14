@@ -69,6 +69,55 @@ ${recent}`,
 
     continuationSummary: (title, text, len) =>
         `下面是小说《${title}》续写的一章。请写一份约 ${len} 字的剧情摘要，写清发生的事、人物状态变化和新埋的伏笔。只输出摘要。\n\n${text}`,
+
+    rpCard: ({ title, mode, target, userRole, bible, style, recent, outline }) =>
+        `你是 SillyTavern 角色卡设计专家。请根据小说《${title}》的资料，设计一张高质量的 Character Card V2，用于从原作断更处继续角色扮演（RP）。
+模式：${mode === 'character' ? `指定人物卡（扮演角色：${target || '主角'}）` : `群像剧情卡（扮演《${title}》的世界与所有配角，推进剧情）`}
+${userRole ? `玩家（{{user}}）切入身份与开场要求：${userRole}\n` : ''}
+请严格只输出一个合法 JSON 对象（不要输出 markdown 代码块外的任何说明），字段如下：
+{
+  "name": "角色卡名称",
+  "description": "核心设定（人物身份/关系/世界观/力量体系，精炼且信息密度高）",
+  "personality": "性格特征、说话语气、口头禅与行为风格",
+  "scenario": "原作断更处的当前局势、时间地点、核心冲突与未回收伏笔",
+  "first_mes": "紧接最近正文结尾的沉浸式开场白，自然留出给 {{user}} 互动的切入点，禁止替 {{user}} 决定行动或台词",
+  "alternate_greetings": ["不同切入点或视角的备用开场白1", "不同切入点或视角的备用开场白2"],
+  "mes_example": "<START>\\n{{user}}: 示例互动\\n{{char}}: 贴合原作口吻的回复示例",
+  "system_prompt": "基于原作风格说明整理的 RP 指令（人称视角、叙事节奏、用词习惯、防 OOC 规则、禁止替 {{user}} 行动）",
+  "tags": ["小说RP", "${title}"]
+}
+
+【故事档案】
+${bible || '（无，请参考最近正文）'}
+
+【文风说明】
+${style || '（无，请参考最近正文）'}
+
+【后续大纲】
+${outline || '（无）'}
+
+【最近剧情与正文】
+${recent}`,
+
+    rpLorebook: (title, bible, summaries) =>
+        `你是 SillyTavern 世界书（Lorebook）设计专家。请根据小说《${title}》的故事档案与剧情摘要，拆分成 8~18 条结构化的世界书条目，供角色扮演时按关键词按需触发。
+覆盖维度：主要人物（每人一条，触发词包含姓名、昵称、称号）、重要势力/地点、力量体系与世界规则（可设 constant 为 true）、核心道具/未回收伏笔与主线脉络。
+
+请严格只输出一个合法 JSON 数组（不要输出任何额外说明），每项格式：
+[
+  {
+    "name": "条目名称",
+    "keys": ["触发词1", "触发词2"],
+    "content": "100~300字的精炼设定或剧情状态说明",
+    "constant": false
+  }
+]
+
+【故事档案】
+${bible || '（无）'}
+
+【剧情摘要】
+${summaries || '（无）'}`,
 };
 
 // ---------------------------------------------------------------- helpers
@@ -289,6 +338,66 @@ function newProject(title, source) {
 
 // ---------------------------------------------------------------- project backup
 
+function defaultRp() {
+    return {
+        mode: 'world',
+        target: '',
+        userRole: '',
+        name: '',
+        description: '',
+        personality: '',
+        scenario: '',
+        first_mes: '',
+        alternate_greetings: [],
+        mes_example: '',
+        system_prompt: '',
+        creator_notes: '',
+        tags: [],
+        lorebook: [],
+    };
+}
+
+function ensureRp(p) {
+    if (!p.rp || typeof p.rp !== 'object') p.rp = defaultRp();
+    const rp = p.rp;
+    const def = defaultRp();
+    for (const [k, v] of Object.entries(def)) {
+        if (rp[k] === undefined) rp[k] = Array.isArray(v) ? [] : v;
+    }
+    return rp;
+}
+
+function isValidRp(rp) {
+    if (rp === undefined) return true;
+    if (!rp || typeof rp !== 'object' || Array.isArray(rp)) return false;
+    const strFields = ['mode', 'target', 'userRole', 'name', 'description', 'personality', 'scenario', 'first_mes', 'mes_example', 'system_prompt', 'creator_notes'];
+    if (!strFields.every(k => rp[k] === undefined || typeof rp[k] === 'string')) return false;
+    if (rp.alternate_greetings !== undefined && (!Array.isArray(rp.alternate_greetings) || !rp.alternate_greetings.every(x => typeof x === 'string'))) return false;
+    if (rp.tags !== undefined && (!Array.isArray(rp.tags) || !rp.tags.every(x => typeof x === 'string'))) return false;
+    if (rp.lorebook !== undefined && (!Array.isArray(rp.lorebook) || !rp.lorebook.every(e =>
+        e && typeof e === 'object'
+        && typeof e.name === 'string' && typeof e.content === 'string'
+        && Array.isArray(e.keys) && e.keys.every(k => typeof k === 'string')
+        && (e.constant === undefined || typeof e.constant === 'boolean')
+        && (e.enabled === undefined || typeof e.enabled === 'boolean')
+    ))) return false;
+    return true;
+}
+
+function parseJsonBlock(raw) {
+    const cleaned = String(raw || '').trim().replace(/^```(?:json)?\s*\n?/i, '').replace(/\n?```\s*$/i, '').trim();
+    try { return JSON.parse(cleaned); } catch { /* fallthrough */ }
+    const startObj = cleaned.indexOf('{');
+    const startArr = cleaned.indexOf('[');
+    const isArr = startArr !== -1 && (startObj === -1 || startArr < startObj);
+    const start = isArr ? startArr : startObj;
+    const end = cleaned.lastIndexOf(isArr ? ']' : '}');
+    if (start !== -1 && end > start) {
+        try { return JSON.parse(cleaned.slice(start, end + 1)); } catch { /* fallthrough */ }
+    }
+    throw new Error('模型未返回有效 JSON，请重试或更换模型');
+}
+
 function readBackup(json) {
     let data;
     try { data = JSON.parse(json); }
@@ -300,6 +409,7 @@ function readBackup(json) {
         || !Number.isSafeInteger(p.chunkChars) || p.chunkChars <= 0
         || !Number.isFinite(p.createdAt) || !Number.isFinite(p.updatedAt)
         || (p.draft !== undefined && typeof p.draft !== 'string')
+        || !isValidRp(p.rp)
         || !Array.isArray(p.summaries) || !Array.isArray(p.continuations)
         || !p.summaries.every(x => x === null || strings(x, ['title', 'text']))
         || !p.continuations.every(c => strings(c, ['id', 'title', 'text', 'summary', 'direction'])
@@ -307,9 +417,11 @@ function readBackup(json) {
         throw new Error('备份数据不完整，未导入');
     }
     // 仅恢复项目字段，不导入任何宿主设置。
-    const { title, source, chunkChars, summaries, bible, style, outline, continuations, createdAt, draft } = p;
-    return { id: uid(), title: title + '（恢复）', source, chunkChars, summaries, bible, style,
+    const { title, source, chunkChars, summaries, bible, style, outline, continuations, createdAt, draft, rp } = p;
+    const restored = { id: uid(), title: title + '（恢复）', source, chunkChars, summaries, bible, style,
         outline, continuations, createdAt, updatedAt: Date.now(), draft: draft ?? '' };
+    if (rp !== undefined) restored.rp = rp;
+    return restored;
 }
 
 function backupProject(p) {
@@ -735,6 +847,232 @@ async function generateOutline() {
     });
 }
 
+// ---------------------------------------------------------------- RP character card & lorebook
+
+function buildCharacterBook(title, entries) {
+    return {
+        name: `${title}·世界书`,
+        description: `由《${title}》故事档案自动生成`,
+        scan_depth: 4,
+        token_budget: 2048,
+        recursive_scanning: false,
+        extensions: {},
+        entries: entries.map((e, idx) => ({
+            id: idx,
+            keys: Array.isArray(e.keys) ? e.keys.filter(Boolean) : [],
+            secondary_keys: [],
+            comment: e.name || `条目 ${idx + 1}`,
+            content: e.content || '',
+            constant: !!e.constant,
+            selective: false,
+            insertion_order: 100 + idx,
+            enabled: e.enabled !== false,
+            position: 'before_char',
+            use_regex: false,
+            extensions: {
+                position: 0,
+                exclude_recursion: false,
+                display_index: idx,
+                probability: 100,
+                useProbability: true,
+                depth: 4,
+                selectiveLogic: 0,
+                group: '',
+                group_override: false,
+                group_weight: 100,
+                prevent_recursion: false,
+                delay_until_recursion: false,
+                scan_depth: null,
+                match_whole_words: null,
+                use_group_scoring: false,
+                case_sensitive: null,
+                automation_id: '',
+                role: 0,
+                vectorized: false,
+            },
+        })),
+    };
+}
+
+function buildCharaCardV2(p) {
+    const rp = ensureRp(p);
+    const name = (rp.name || p.title || '未命名角色').trim();
+    const data = {
+        name,
+        description: rp.description || '',
+        personality: rp.personality || '',
+        scenario: rp.scenario || '',
+        first_mes: rp.first_mes || '',
+        mes_example: rp.mes_example || '',
+        creator_notes: rp.creator_notes || `由「太监小说续写」从《${p.title}》生成`,
+        system_prompt: rp.system_prompt || '',
+        post_history_instructions: '',
+        alternate_greetings: (rp.alternate_greetings || []).filter(Boolean),
+        tags: (rp.tags || []).filter(Boolean),
+        creator: '太监小说续写',
+        character_version: '1.0',
+        extensions: {},
+    };
+    if (rp.lorebook?.length) {
+        data.character_book = buildCharacterBook(p.title, rp.lorebook);
+    }
+    return {
+        spec: 'chara_card_v2',
+        spec_version: '2.0',
+        name: data.name,
+        description: data.description,
+        personality: data.personality,
+        scenario: data.scenario,
+        first_mes: data.first_mes,
+        mes_example: data.mes_example,
+        data,
+    };
+}
+
+function buildStandaloneLorebook(p) {
+    const entries = {};
+    (p.rp?.lorebook || []).forEach((e, idx) => {
+        entries[String(idx)] = {
+            uid: idx,
+            key: Array.isArray(e.keys) ? e.keys.filter(Boolean) : [],
+            keysecondary: [],
+            comment: e.name || `条目 ${idx + 1}`,
+            content: e.content || '',
+            constant: !!e.constant,
+            selective: false,
+            selectiveLogic: 0,
+            addMemo: true,
+            order: 100 + idx,
+            position: 0,
+            disable: e.enabled === false,
+            excludeRecursion: false,
+            preventRecursion: false,
+            delayUntilRecursion: false,
+            probability: 100,
+            useProbability: true,
+            depth: 4,
+            group: '',
+            groupOverride: false,
+            groupWeight: 100,
+            scanDepth: null,
+            caseSensitive: null,
+            matchWholeWords: null,
+            useGroupScoring: null,
+            automationId: '',
+            role: null,
+            vectorized: false,
+            sticky: 0,
+            cooldown: 0,
+            delay: 0,
+        };
+    });
+    return { entries };
+}
+
+async function generateRpCard() {
+    const p = current;
+    if (!p?.source) return notify('warning', '请先导入原文');
+    const rp = ensureRp(p);
+    if (rp.mode === 'character' && !rp.target.trim()) {
+        return notify('warning', '请填写要制作的角色名');
+    }
+    await runTask('生成角色卡', async () => {
+        setProgress('生成角色卡中…');
+        const s = settings();
+        const sums = recentSummaries(p, Math.min(s.summaryBudgetChars || 4000, 6000));
+        const tail = recentText(p, Math.min(s.recentTextChars, 4000));
+        const recent = [sums && `【前情摘要】\n${sums}`, `【最近正文】\n${tail}`].filter(Boolean).join('\n\n');
+        const raw = await callModel(PROMPTS.rpCard({
+            title: p.title,
+            mode: rp.mode,
+            target: rp.target.trim(),
+            userRole: rp.userRole.trim(),
+            bible: p.bible,
+            style: p.style,
+            recent,
+            outline: p.outline,
+        }), { responseLength: Math.min(8192, Math.max(3072, s.utilityResponseTokens * 2)) });
+        const parsed = parseJsonBlock(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new Error('角色卡 JSON 格式不正确，请重试');
+        }
+        rp.name = String(parsed.name || (rp.mode === 'character' ? rp.target.trim() : `${p.title}·剧情世界`)).trim();
+        rp.description = String(parsed.description || '').trim();
+        rp.personality = String(parsed.personality || '').trim();
+        rp.scenario = String(parsed.scenario || '').trim();
+        rp.first_mes = String(parsed.first_mes || '').trim();
+        rp.alternate_greetings = Array.isArray(parsed.alternate_greetings)
+            ? parsed.alternate_greetings.map(x => String(x || '').trim()).filter(Boolean)
+            : [];
+        rp.mes_example = String(parsed.mes_example || '').trim();
+        rp.system_prompt = String(parsed.system_prompt || p.style || '').trim();
+        rp.tags = Array.isArray(parsed.tags)
+            ? parsed.tags.map(x => String(x || '').trim()).filter(Boolean)
+            : ['小说RP', p.title];
+        renderRp();
+        await saveNow();
+        notify('success', `角色卡「${rp.name}」已生成，可编辑后导入酒馆或导出`);
+    });
+}
+
+async function generateRpLorebook() {
+    const p = current;
+    if (!p?.source) return notify('warning', '请先导入原文');
+    const sums = p.summaries.filter(x => x?.text);
+    if (!p.bible && !sums.length) return notify('warning', '请先生成故事档案或分段摘要');
+    await runTask('生成世界书', async () => {
+        const s = settings();
+        const merged = sums.length ? await compressToLimit(p.title, sums, Math.min(s.bibleInputChars, 24000)) : '';
+        setProgress('生成配套世界书条目…');
+        const raw = await callModel(PROMPTS.rpLorebook(p.title, p.bible, merged), {
+            responseLength: Math.min(8192, Math.max(3072, s.utilityResponseTokens * 2)),
+        });
+        const parsed = parseJsonBlock(raw);
+        const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.entries) ? parsed.entries : null;
+        if (!list?.length) throw new Error('未解析出有效的世界书条目，请重试');
+        const rp = ensureRp(p);
+        rp.lorebook = list.map((e, i) => ({
+            name: String(e?.name || e?.comment || `条目 ${i + 1}`).trim(),
+            keys: Array.isArray(e?.keys)
+                ? e.keys.map(k => String(k || '').trim()).filter(Boolean)
+                : String(e?.keys || '').split(/[,，、]/).map(k => k.trim()).filter(Boolean),
+            content: String(e?.content || '').trim(),
+            constant: !!e?.constant,
+            enabled: e?.enabled !== false,
+        })).filter(e => e.content);
+        renderRp();
+        await saveNow();
+        notify('success', `已生成 ${rp.lorebook.length} 条世界书条目（导出角色卡时将自动内嵌）`);
+    });
+}
+
+async function importCardToST() {
+    const p = current;
+    if (!p) return notify('warning', '请先选择项目');
+    const rp = ensureRp(p);
+    if (!rp.name && !rp.description && !rp.first_mes) {
+        return notify('warning', '请先生成或填写角色卡内容');
+    }
+    const card = buildCharaCardV2(p);
+    const json = JSON.stringify(card, null, 2);
+    const safeName = (card.data.name || p.title || 'character').replace(/[\\/:*?"<>|]/g, '_');
+    try {
+        const headers = { ...(ctx().getRequestHeaders?.() || {}) };
+        delete headers['Content-Type'];
+        delete headers['content-type'];
+        const form = new FormData();
+        form.append('avatar', new Blob([json], { type: 'application/json' }), `${safeName}.json`);
+        form.append('file_type', 'json');
+        const res = await fetch('/api/characters/import', { method: 'POST', headers, body: form });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        await ctx().getCharacters?.();
+        notify('success', `角色卡「${card.data.name}」已导入到酒馆角色列表${card.data.character_book ? '（含世界书）' : ''}`);
+    } catch (e) {
+        download(`${safeName}_角色卡.json`, json, 'application/json');
+        notify('warning', `直连导入失败（${e.message}），已自动下载 V2 角色卡 JSON，请在酒馆角色列表手动导入`);
+    }
+}
+
 // ---------------------------------------------------------------- popups
 
 async function confirmPopup(text) {
@@ -796,6 +1134,7 @@ const PANEL_HTML = `
       <div class="nc_tab active" data-tab="source">① 原文</div>
       <div class="nc_tab" data-tab="analysis">② 分析</div>
       <div class="nc_tab" data-tab="write">③ 续写</div>
+      <div class="nc_tab" data-tab="rp">④ 角色卡</div>
       <small id="nc_save_status" role="status"></small>
     </div>
 
@@ -867,6 +1206,53 @@ const PANEL_HTML = `
         <label>已续写章节 <span id="nc_cont_stats"></span></label>
         <div id="nc_continuations"></div>
       </div>
+
+      <div class="nc_page" data-page="rp" style="display:none">
+        <div class="nc_chunk_bar">
+          <div class="nc_row nc_chunk_custom">
+            <select id="nc_rp_mode" class="text_pole" aria-label="角色卡模式">
+              <option value="world">群像剧情卡（整部小说世界）</option>
+              <option value="character">指定人物卡（1v1 角色扮演）</option>
+            </select>
+            <input id="nc_rp_target" class="text_pole" placeholder="人物卡模式填写角色名（如：女主/反派）">
+          </div>
+          <input id="nc_rp_user_role" class="text_pole" placeholder="你的切入身份/开场要求（可选，如：我作为主角本人接管身体）">
+          <div class="nc_row">
+            <div class="menu_button nc_primary" id="nc_do_rp_card"><i class="fa-solid fa-id-card"></i> 一键生成角色卡</div>
+            <div class="menu_button" id="nc_do_rp_lore"><i class="fa-solid fa-book-atlas"></i> 生成世界书</div>
+            <div class="menu_button" id="nc_rp_import"><i class="fa-solid fa-file-import"></i> 导入酒馆</div>
+            <div class="menu_button" id="nc_rp_export_card"><i class="fa-solid fa-download"></i> 导出角色卡</div>
+            <div class="menu_button" id="nc_rp_export_lore"><i class="fa-solid fa-download"></i> 导出世界书</div>
+          </div>
+          <div class="nc_note">建议先在「② 分析」生成故事档案和文风说明。导入/导出的 V2 角色卡会自动内嵌下方世界书条目，所有字段都可手动微调。</div>
+        </div>
+        <label>角色卡名称</label>
+        <input id="nc_rp_name" class="text_pole" placeholder="生成后可编辑">
+        <label>核心设定（Description）</label>
+        <textarea id="nc_rp_desc" class="text_pole" rows="6" placeholder="人物身份、世界观、力量体系、关系网……"></textarea>
+        <label>性格与基调（Personality）</label>
+        <textarea id="nc_rp_pers" class="text_pole" rows="3" placeholder="性格特征、说话语气、口头禅……"></textarea>
+        <label>当前场景与局势（Scenario）</label>
+        <textarea id="nc_rp_scen" class="text_pole" rows="4" placeholder="原作断更处的局势、冲突与未回收伏笔……"></textarea>
+        <label>开场白（First Message）</label>
+        <textarea id="nc_rp_first" class="text_pole" rows="6" placeholder="紧接原作结尾的 RP 开场白……"></textarea>
+        <details>
+          <summary>更多角色卡字段（备用开场白 / 对话示例 / 专属系统指令）</summary>
+          <div class="nc_rp_extra">
+            <label>备用开场白（多条之间用单独一行 === 分隔）</label>
+            <textarea id="nc_rp_alts" class="text_pole" rows="5" placeholder="备用开场白 1&#10;===&#10;备用开场白 2"></textarea>
+            <label>对话示例（Example Dialogue）</label>
+            <textarea id="nc_rp_example" class="text_pole" rows="4" placeholder="<START>&#10;{{user}}: …&#10;{{char}}: …"></textarea>
+            <label>专属系统提示词（System Prompt，融入原作风格）</label>
+            <textarea id="nc_rp_sys" class="text_pole" rows="5" placeholder="防 OOC 规则、原作人称与文风要求……"></textarea>
+          </div>
+        </details>
+        <div class="nc_row nc_rp_lore_head">
+          <label>配套世界书 <span id="nc_rp_lore_stats"></span></label>
+          <div class="menu_button" id="nc_rp_lore_add"><i class="fa-solid fa-plus"></i> 新增条目</div>
+        </div>
+        <div id="nc_rp_lore_list" class="nc_list"></div>
+      </div>
     </div>
   </div>
 </div>`;
@@ -901,8 +1287,9 @@ const SETTINGS_HTML = `
 let switching = false;
 
 function lockPanel(on) {
-    $('#nc_project, #nc_file, #nc_backup_file, #nc_tools, #nc_chunk_mode, #nc_chunk_value').prop('disabled', on);
-    $('#nc_panel textarea, #nc_direction').prop('readOnly', on);
+    $('#nc_project, #nc_file, #nc_backup_file, #nc_tools, #nc_chunk_mode, #nc_chunk_value, #nc_rp_mode').prop('disabled', on);
+    $('#nc_panel textarea, #nc_direction, #nc_rp_target, #nc_rp_user_role, #nc_rp_name, .nc_lore_name, .nc_lore_keys').prop('readOnly', on);
+    $('#nc_panel .nc_lore_const').prop('disabled', on);
     $('#nc_panel .nc_body .menu_button, #nc_actions .menu_button').toggleClass('disabled', on);
 }
 
@@ -956,6 +1343,7 @@ async function refresh(id = current?.id) {
     renderSource();
     renderSummaries();
     renderContinuations();
+    renderRp();
 }
 
 function renderStats() {
@@ -1058,6 +1446,47 @@ function renderContinuations(openIndex = current?.continuations.length - 1) {
       </details>`).join(''));
     const row = document.querySelector('#nc_continuations details[open]');
     if (row) mountEditor(row);
+}
+
+function renderRpLorebook() {
+    const list = current?.rp?.lorebook || [];
+    $('#nc_rp_lore_stats').text(list.length ? `（${list.length} 条）` : '（未生成）');
+    if (!list.length) {
+        $('#nc_rp_lore_list').html('<div class="nc_note">点击「生成世界书」自动拆分人物/设定/伏笔，或点「新增条目」手动添加。</div>');
+        return;
+    }
+    $('#nc_rp_lore_list').html(list.map((e, i) => `
+      <details class="nc_item_block done nc_lore_item" data-index="${i}">
+        <summary>${e.constant ? '★ ' : ''}${i + 1}. ${esc(e.name || '未命名条目')} <small>${esc((e.keys || []).join(' / '))}</small></summary>
+        <div class="nc_lore_editor">
+          <div class="nc_row">
+            <input class="text_pole nc_lore_name" data-index="${i}" value="${esc(e.name)}" placeholder="条目名称">
+            <input class="text_pole nc_lore_keys" data-index="${i}" value="${esc((e.keys || []).join(', '))}" placeholder="触发关键词（逗号分隔）">
+          </div>
+          <label class="nc_inline_check"><input type="checkbox" class="nc_lore_const" data-index="${i}" ${e.constant ? 'checked' : ''}> 常驻触发（无需关键词）</label>
+          <textarea class="text_pole nc_lore_content" data-index="${i}" rows="4">${esc(e.content)}</textarea>
+          <div class="nc_row">
+            <div class="menu_button nc_lore_del" data-index="${i}">删除条目</div>
+          </div>
+        </div>
+      </details>`).join(''));
+    if (busy || switching) lockPanel(true);
+}
+
+function renderRp() {
+    const rp = current?.rp || defaultRp();
+    $('#nc_rp_mode').val(rp.mode || 'world');
+    $('#nc_rp_target').val(rp.target || '').toggle((rp.mode || 'world') === 'character');
+    $('#nc_rp_user_role').val(rp.userRole || '');
+    $('#nc_rp_name').val(rp.name || '');
+    $('#nc_rp_desc').val(rp.description || '');
+    $('#nc_rp_pers').val(rp.personality || '');
+    $('#nc_rp_scen').val(rp.scenario || '');
+    $('#nc_rp_first').val(rp.first_mes || '');
+    $('#nc_rp_alts').val((rp.alternate_greetings || []).join('\n===\n'));
+    $('#nc_rp_example').val(rp.mes_example || '');
+    $('#nc_rp_sys').val(rp.system_prompt || '');
+    renderRpLorebook();
 }
 
 function fitViewport() {
@@ -1290,6 +1719,81 @@ function bindEvents() {
             renderStats();
             await saveNow();
         });
+    });
+
+    // 角色卡 / RP
+    $doc.on('change', '#nc_rp_mode', function () {
+        const mode = this.value;
+        $('#nc_rp_target').toggle(mode === 'character');
+        if (!current) return;
+        ensureRp(current).mode = mode;
+        markDirty();
+    });
+    const RP_FIELD_MAP = {
+        nc_rp_target: 'target',
+        nc_rp_user_role: 'userRole',
+        nc_rp_name: 'name',
+        nc_rp_desc: 'description',
+        nc_rp_pers: 'personality',
+        nc_rp_scen: 'scenario',
+        nc_rp_first: 'first_mes',
+        nc_rp_example: 'mes_example',
+        nc_rp_sys: 'system_prompt',
+    };
+    $doc.on('input', '#nc_rp_target, #nc_rp_user_role, #nc_rp_name, #nc_rp_desc, #nc_rp_pers, #nc_rp_scen, #nc_rp_first, #nc_rp_alts, #nc_rp_example, #nc_rp_sys', function () {
+        if (!current) return;
+        const rp = ensureRp(current);
+        if (this.id === 'nc_rp_alts') {
+            rp.alternate_greetings = this.value.split(/\n===\n/).map(s => s.trim()).filter(Boolean);
+        } else {
+            rp[RP_FIELD_MAP[this.id]] = this.value;
+        }
+        markDirty();
+    });
+    $doc.on('click', '#nc_do_rp_card', generateRpCard);
+    $doc.on('click', '#nc_do_rp_lore', generateRpLorebook);
+    $doc.on('click', '#nc_rp_import', () => changeProject(importCardToST));
+    $doc.on('click', '#nc_rp_export_card', () => {
+        if (!current) return notify('warning', '请先选择项目');
+        const rp = ensureRp(current);
+        if (!rp.name && !rp.description && !rp.first_mes) return notify('warning', '请先生成或填写角色卡内容');
+        const card = buildCharaCardV2(current);
+        const safeName = (card.data.name || current.title || 'character').replace(/[\\/:*?"<>|]/g, '_');
+        download(`${safeName}_角色卡.json`, JSON.stringify(card, null, 2), 'application/json');
+    });
+    $doc.on('click', '#nc_rp_export_lore', () => {
+        if (!current) return notify('warning', '请先选择项目');
+        const list = current.rp?.lorebook || [];
+        if (!list.length) return notify('warning', '暂无世界书条目，请先生成或新增');
+        const safeName = (current.title || 'lorebook').replace(/[\\/:*?"<>|]/g, '_');
+        download(`${safeName}_世界书.json`, JSON.stringify(buildStandaloneLorebook(current), null, 2), 'application/json');
+    });
+    $doc.on('click', '#nc_rp_lore_add', () => {
+        if (!current) return notify('warning', '请先选择项目');
+        const rp = ensureRp(current);
+        rp.lorebook.push({ name: '新条目', keys: [], content: '', constant: false, enabled: true });
+        renderRpLorebook();
+        $('#nc_rp_lore_list details').last().prop('open', true);
+        markDirty();
+    });
+    $doc.on('input change', '.nc_lore_name, .nc_lore_keys, .nc_lore_content, .nc_lore_const', function () {
+        const i = Number(this.dataset.index);
+        const item = current?.rp?.lorebook?.[i];
+        if (!item) return;
+        if (this.classList.contains('nc_lore_name')) item.name = this.value;
+        else if (this.classList.contains('nc_lore_keys')) item.keys = this.value.split(/[,，、]/).map(k => k.trim()).filter(Boolean);
+        else if (this.classList.contains('nc_lore_content')) item.content = this.value;
+        else if (this.classList.contains('nc_lore_const')) item.constant = this.checked;
+        const row = $(this).closest('details');
+        row.children('summary').html(`${item.constant ? '★ ' : ''}${i + 1}. ${esc(item.name || '未命名条目')} <small>${esc((item.keys || []).join(' / '))}</small>`);
+        markDirty();
+    });
+    $doc.on('click', '.nc_lore_del', function () {
+        const i = Number(this.dataset.index);
+        if (!current?.rp?.lorebook?.[i]) return;
+        current.rp.lorebook.splice(i, 1);
+        renderRpLorebook();
+        markDirty();
     });
 
     // 设置面板

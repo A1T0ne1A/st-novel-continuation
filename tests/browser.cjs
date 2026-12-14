@@ -88,7 +88,7 @@ async function check(browser) {
     console.log('PASS migration and shelf');
     for (const [width, height] of [[320, 568], [390, 844], [768, 350], [1280, 800]]) {
         await page.setViewportSize({ width, height });
-        for (const name of ['analysis', 'write', 'source']) {
+        for (const name of ['analysis', 'write', 'rp', 'source']) {
             await tab(name);
             const overflow = await page.evaluate(() => [...document.querySelectorAll('#nc_panel, .nc_header, .nc_tabs, .nc_body, .nc_page')]
                 .filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.className));
@@ -279,6 +279,75 @@ async function check(browser) {
     assert.ok(await page.evaluate(() => mergedLength <= 5000));
     assert.equal(await value('#nc_bible'), '压缩后生成的档案');
     console.log('PASS 1M characters, chunk presets & target count, param sync, legacy API, resume, bounded compression');
+    // RP character card & lorebook generation, editing, export, direct import & fallback
+    await tab('rp');
+    await page.fill('#nc_rp_user_role', '作为路人甲在断更前夜介入');
+    await page.evaluate(() => {
+        host.generateRawData = () => {};
+        host.getRequestHeaders = () => ({ 'X-CSRF-Token': 'tok', 'Content-Type': 'application/json' });
+        window.refreshedChars = 0;
+        host.getCharacters = async () => { window.refreshedChars++; };
+        host.generateRaw = async ({ prompt }) => {
+            if (prompt.includes('Character Card V2')) {
+                return '```json\n' + JSON.stringify({
+                    name: '长篇·剧情世界',
+                    description: '核心世界观设定',
+                    personality: '冷峻克制',
+                    scenario: '断更前夜的港口风波',
+                    first_mes: '雨夜码头灯火摇曳，你推开了酒馆的门。',
+                    alternate_greetings: ['备用开场一', '备用开场二'],
+                    mes_example: '<START>\n{{user}}: 你好\n{{char}}: 来者何人？',
+                    system_prompt: '保持冷峻文风，不替用户行动',
+                    tags: ['小说RP', '长篇'],
+                }) + '\n```';
+            }
+            if (prompt.includes('世界书')) {
+                return JSON.stringify([
+                    { name: '世界规则', keys: ['规则', '力量体系'], content: '核心规则说明', constant: true },
+                    { name: '主角', keys: ['主角', '阿明'], content: '主角背景与状态', constant: false },
+                ]);
+            }
+            return '摘要';
+        };
+    });
+    await click('#nc_do_rp_card');
+    await idle();
+    assert.equal(await value('#nc_rp_name'), '长篇·剧情世界');
+    assert.equal(await value('#nc_rp_first'), '雨夜码头灯火摇曳，你推开了酒馆的门。');
+    assert.equal((await get('b')).rp.alternate_greetings.length, 2);
+    await click('#nc_do_rp_lore');
+    await idle();
+    assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), 2);
+    await click('#nc_rp_lore_add');
+    assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), 3);
+    await click('#nc_rp_lore_list .nc_lore_del >> nth=2');
+    assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), 2);
+    const cardDl = page.waitForEvent('download');
+    await click('#nc_rp_export_card');
+    const cardJson = JSON.parse(fs.readFileSync(await (await cardDl).path()).toString());
+    assert.equal(cardJson.spec, 'chara_card_v2');
+    assert.equal(cardJson.data.name, '长篇·剧情世界');
+    assert.equal(cardJson.data.character_book.entries.length, 2);
+    assert.equal(cardJson.data.character_book.entries[0].constant, true);
+    const loreDl = page.waitForEvent('download');
+    await click('#nc_rp_export_lore');
+    const loreJson = JSON.parse(fs.readFileSync(await (await loreDl).path()).toString());
+    assert.equal(Object.keys(loreJson.entries).length, 2);
+    assert.deepEqual(loreJson.entries['1'].key, ['主角', '阿明']);
+    // Direct import into SillyTavern succeeds when /api/characters/import returns 200
+    await page.route('**/api/characters/import', route => route.fulfill({ status: 200, body: '{}' }));
+    await click('#nc_rp_import');
+    await idle();
+    assert.equal(await page.evaluate(() => window.refreshedChars), 1);
+    // Fallback download when direct import fails
+    await page.unroute('**/api/characters/import');
+    await page.route('**/api/characters/import', route => route.fulfill({ status: 500, body: 'err' }));
+    const fallbackDl = page.waitForEvent('download');
+    await click('#nc_rp_import');
+    await idle();
+    const fallbackJson = JSON.parse(fs.readFileSync(await (await fallbackDl).path()).toString());
+    assert.equal(fallbackJson.spec, 'chara_card_v2');
+    console.log('PASS RP character card, lorebook, export, direct import and fallback');
     for (const [name, buffer] of [['UTF8', Buffer.from('中文')], ['GBK', Buffer.from([0xd6, 0xd0, 0xce, 0xc4])]]) {
         await page.setInputFiles('#nc_file', { name: name + '.txt', mimeType: 'text/plain', buffer });
         await idle();
