@@ -1,0 +1,295 @@
+// Standalone smoke test. Supply Playwright and jQuery 3.x outside the extension.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { chromium } = require('playwright');
+
+async function check(browser) {
+    const page = await browser.newPage({ viewport: { width: 360, height: 740 }, hasTouch: true, isMobile: true });
+    page.setDefaultTimeout(5000);
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    await page.route('**/*', route => route.fulfill({
+        contentType: 'text/html',
+        body: `<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+        <style>body{color:white;background:#151619;font:16px sans-serif;margin:0}
+        .menu_button{display:flex;align-items:center;border:1px solid #888;border-radius:6px;color:inherit;background:#303135;cursor:pointer}
+        .text_pole{width:100%;padding:6px;color:inherit;background:#121317;border:1px solid #555}</style>
+        <div id="extensionsMenu"></div><div id="extensions_settings2"></div>`,
+    }));
+    await page.goto('http://localhost/');
+    await page.addScriptTag({ path: process.env.NC_JQUERY || require.resolve('jquery') });
+    await page.addStyleTag({ path: path.resolve(__dirname, '../style.css') });
+    await page.evaluate(async () => {
+        const base = {
+            id: 'a', title: '旧版书籍'.repeat(18), source: '第一章 初见\n春日。',
+            chunkChars: 12000, summaries: [{ title: '第一章 初见', text: '旧摘要' }],
+            bible: '故事档案', style: '文风', outline: '旧大纲',
+            continuations: [], createdAt: 1, updatedAt: 2,
+        };
+        const large = Array.from({ length: 500 }, (_, i) => '第' + (i + 1) + '章\n' + '文'.repeat(2000) + '\n').join('');
+        await new Promise((resolve, reject) => {
+            const req = indexedDB.open('st_novel_continuation', 1);
+            req.onupgradeneeded = () => {
+                const table = req.result.createObjectStore('projects', { keyPath: 'id' });
+                table.put(base);
+                table.put({ ...base, id: 'b', title: '长篇', source: large, summaries: [], updatedAt: 1 });
+            };
+            req.onsuccess = () => { req.result.close(); resolve(); };
+            req.onerror = () => reject(req.error);
+        });
+        window.writes = [];
+        const put = IDBObjectStore.prototype.put;
+        IDBObjectStore.prototype.put = function (...args) {
+            writes.push(this.name);
+            return put.apply(this, args);
+        };
+        window.prompts = [];
+        window.notes = [];
+        window.toastr = Object.fromEntries(['error', 'warning', 'success', 'info'].map(k => [k, msg => notes.push([k, msg])]));
+        window.host = {
+            extensionSettings: {}, saveSettingsDebounced() {}, POPUP_TYPE: { INPUT: 1, CONFIRM: 2 },
+            callGenericPopup: async (_, type) => type === 1 ? null : 1,
+            generateRawData() {},
+            generateRaw: (async ({ prompt }) => {
+                prompts.push(prompt);
+                if (prompt.startsWith('下面是') && window.hold) {
+                    return new Promise(resolve => { window.finish = resolve; });
+                }
+                return prompt.startsWith('下面是') ? '摘要' : '雨停了。\n门口多了个人。';
+            }).bind(null),
+            stopGeneration: () => window.finish?.('停止后的结果'),
+        };
+        window.SillyTavern = { getContext: () => host };
+    });
+    await page.addScriptTag({ path: path.resolve(__dirname, '../index.js'), type: 'module' });
+    const click = selector => page.locator(selector).first().click();
+    const value = selector => page.inputValue(selector);
+    const tab = name => click('.nc_tab[data-tab="' + name + '"]');
+    const idle = () => page.waitForFunction(() => !document.querySelector('#nc_project').disabled);
+    const get = id => page.evaluate(async id => {
+        const db = await new Promise(resolve => {
+            const req = indexedDB.open('st_novel_continuation');
+            req.onsuccess = () => resolve(req.result);
+        });
+        const read = table => new Promise(resolve => {
+            const req = db.transaction(table).objectStore(table).get(id);
+            req.onsuccess = () => resolve(req.result);
+        });
+        try { return { ...await read('projects'), source: await read('sources') }; }
+        finally { db.close(); }
+    }, id);
+    await click('#nc_wand');
+    await idle();
+    assert.equal((await get('a')).source, '第一章 初见\n春日。');
+    assert.equal((await get('a')).summaries[0].text, '旧摘要');
+    assert.ok((await get('b')).source.length > 1e6);
+    assert.equal(await value('#nc_project'), 'a');
+    console.log('PASS migration and shelf');
+    for (const [width, height] of [[320, 568], [390, 844], [768, 350], [1280, 800]]) {
+        await page.setViewportSize({ width, height });
+        for (const name of ['analysis', 'write', 'source']) {
+            await tab(name);
+            const overflow = await page.evaluate(() => [...document.querySelectorAll('#nc_panel, .nc_header, .nc_tabs, .nc_body, .nc_page')]
+                .filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.className));
+            assert.deepEqual(overflow, [], width + ' ' + name + ' overflow ' + overflow);
+        }
+        await page.tap('#nc_tools');
+        const menu = await page.locator('#nc_actions').boundingBox();
+        if (process.env.NC_SHOTS) await page.screenshot({ path: path.join(process.env.NC_SHOTS, 'menu-' + width + '.png') });
+        assert.equal(await page.evaluate(() => document.body.scrollWidth), width);
+        assert.ok(menu && menu.x >= 0 && menu.x + menu.width <= width + 1 && menu.y + menu.height <= height + 1);
+        await click('#nc_tools');
+        await click('#nc_close');
+        await click('#nc_wand');
+    }
+    console.log('PASS responsive layout');
+    await page.setViewportSize({ width: 360, height: 670 });
+    await tab('write');
+    await click('#nc_do_outline');
+    assert.equal(await value('#nc_outline'), '旧大纲');
+    assert.equal(await page.evaluate(() => prompts.length), 0);
+    await page.fill('#nc_direction', '只给甲书');
+    await page.selectOption('#nc_project', 'b');
+    await idle();
+    assert.equal(await value('#nc_direction'), '');
+    await page.evaluate(() => {
+        writes.length = 0;
+        for (let i = 1; i <= 20; i++) $('#nc_outline').val('新' + i).trigger('input');
+    });
+    await page.waitForFunction(() => $('#nc_save_status').text() === '已保存');
+    assert.deepEqual(await page.evaluate(() => writes), ['projects', 'shelf']);
+    assert.equal((await get('b')).outline, '新20');
+    await page.selectOption('#nc_project', 'a');
+    await idle();
+    assert.equal(await value('#nc_direction'), '只给甲书');
+    console.log('PASS cancel, per-project drafts and 20 edits in one transaction');
+    await page.evaluate(() => { window.hold = true; });
+    await click('#nc_do_continue');
+    await page.waitForFunction(() => typeof window.finish === 'function');
+    assert.ok(await page.isVisible('#nc_stop'));
+    assert.equal((await get('a')).continuations.length, 1);
+    await click('#nc_stop');
+    await idle();
+    assert.equal(await value('#nc_direction'), '');
+    assert.equal((await get('a')).continuations[0].title, '续写第1章');
+    assert.equal((await get('a')).continuations[0].summary, '');
+    await page.evaluate(() => { window.hold = false; });
+    await click('.nc_resum');
+    await idle();
+    assert.equal(await value('.nc_cont_summary'), '摘要');
+    await page.fill('.nc_cont_text', '第二章 重逢\n新正文');
+    await click('#nc_do_continue');
+    await idle();
+    const prompt = await page.evaluate(() => prompts.at(-2));
+    assert.ok(!prompt.includes('【续写·') && !prompt.includes('只给甲书') && prompt.includes('新正文'));
+    console.log('PASS stop after draft saved, summary retry and stale exclusion');
+    await tab('source');
+    await click('#nc_source_tail + details summary');
+    await page.fill('#nc_paste', '第二章 重逢\n新内容');
+    await click('#nc_paste_append');
+    await idle();
+    assert.equal((await get('a')).summaries.length, 0);
+    await tab('analysis');
+    await click('#nc_do_summary');
+    await idle();
+    assert.equal((await get('a')).summaries.length, 1);
+    assert.ok(await page.evaluate(() => prompts.at(-1).includes('新内容')));
+    console.log('PASS incremental summaries');
+    await page.fill('#nc_bible', '编辑中的档案');
+    await click('#nc_tools');
+    const download = page.waitForEvent('download');
+    await click('#nc_backup');
+    const bytes = fs.readFileSync(await (await download).path());
+    const backup = JSON.parse(bytes.toString());
+    assert.equal(backup.project.bible, '编辑中的档案');
+    const upload = async buffer => {
+        await page.setInputFiles('#nc_backup_file', { name: 'archive.json', mimeType: 'application/json', buffer });
+        await idle();
+    };
+    await upload(bytes);
+    const copyId = await value('#nc_project');
+    assert.notEqual(copyId, 'a');
+    const restored = await get(copyId);
+    const original = await get('a');
+    assert.deepEqual(restored, { ...original, id: copyId, title: original.title + '（恢复）', updatedAt: restored.updatedAt });
+    assert.equal(original.title, '旧版书籍'.repeat(18));
+    assert.equal(await page.locator('#nc_project option').count(), 3);
+    for (const bad of ['{', '{"format":"unknown"}', JSON.stringify({ ...backup, project: { ...backup.project, chunkChars: -1 } })]) {
+        await upload(Buffer.from(bad));
+        assert.equal(await page.locator('#nc_project option').count(), 3);
+        assert.equal(await value('#nc_project'), copyId);
+    }
+    assert.equal(await page.evaluate(() => notes.filter(([type]) => type === 'error').length), 3);
+    // Simulate a failed final write: neither the new shelf item nor its project may survive.
+    await page.evaluate(() => {
+        const add = IDBObjectStore.prototype.add;
+        IDBObjectStore.prototype.add = function (...args) {
+            if (this.name === 'sources') {
+                IDBObjectStore.prototype.add = add;
+                this.transaction.abort();
+                return;
+            }
+            return add.apply(this, args);
+        };
+    });
+    await upload(bytes);
+    assert.equal(await value('#nc_project'), copyId);
+    assert.deepEqual(await get('a'), original);
+    const counts = await page.evaluate(async () => {
+        const db = await new Promise(resolve => {
+            const req = indexedDB.open('st_novel_continuation');
+            req.onsuccess = () => resolve(req.result);
+        });
+        const sizes = await Promise.all([...db.objectStoreNames].map(name => new Promise(resolve => {
+            const req = db.transaction(name).objectStore(name).count();
+            req.onsuccess = () => resolve(req.result);
+        })));
+        db.close();
+        return sizes;
+    });
+    assert.deepEqual(counts, [3, 3, 3]);
+    await page.evaluate(() => {
+        const put = IDBObjectStore.prototype.put;
+        IDBObjectStore.prototype.put = function (...args) {
+            IDBObjectStore.prototype.put = put;
+            throw new Error('模拟空间不足');
+        };
+    });
+    await page.fill('#nc_bible', '暂未写入');
+    await page.selectOption('#nc_project', 'a');
+    await idle();
+    assert.equal(await value('#nc_project'), copyId);
+    assert.equal(await value('#nc_bible'), '暂未写入');
+    assert.equal(await page.textContent('#nc_save_status'), '保存失败');
+    assert.deepEqual(await get(copyId), restored);
+    console.log('PASS transaction rollback and edit retention on failed switch');
+    await page.selectOption('#nc_project', 'b');
+    await idle();
+    assert.equal((await get(copyId)).bible, '暂未写入');
+    await page.evaluate(() => {
+        window.writes.length = 0;
+        window.prompts.length = 0;
+        delete host.generateRawData;
+        host.generateRaw = async function (prompt, api, instruct, loud, system, length) {
+            if (typeof prompt !== 'string' || length !== 1500) throw new Error('错误的旧版调用参数');
+            prompts.push(prompt.slice(-20));
+            return '摘'.repeat(100);
+        };
+    });
+    await click('#nc_do_summary');
+    await idle();
+    const total = (await get('b')).summaries.length;
+    assert.equal(total, 100);
+    assert.equal(await page.evaluate(() => writes.filter(t => t === 'sources').length), 0);
+    await click('#nc_do_summary');
+    await idle();
+    assert.equal(await page.evaluate(() => prompts.length), total);
+    await page.evaluate(() => {
+        host.extensionSettings.novel_continuation.bibleInputChars = 5000;
+        host.generateRaw = async function ({ prompt }) {
+            if (prompt.includes('【剧情摘要】')) {
+                window.mergedLength = prompt.split('【剧情摘要】\n')[1].length;
+                return '压缩后生成的档案';
+            }
+            return '压缩内容';
+        };
+    });
+    await click('#nc_do_bible');
+    await idle();
+    assert.ok(await page.evaluate(() => mergedLength <= 5000));
+    assert.equal(await value('#nc_bible'), '压缩后生成的档案');
+    console.log('PASS 1M characters, 100 summaries, legacy API, resume, bounded compression');
+    for (const [name, buffer] of [['UTF8', Buffer.from('中文')], ['GBK', Buffer.from([0xd6, 0xd0, 0xce, 0xc4])]]) {
+        await page.setInputFiles('#nc_file', { name: name + '.txt', mimeType: 'text/plain', buffer });
+        await idle();
+        assert.equal((await get(await value('#nc_project'))).source, '中文');
+    }
+    console.log('PASS UTF-8 / GBK import');
+    const books = await page.locator('#nc_project option').count();
+    for (let i = 0; i < books; i++) {
+        await click('#nc_tools');
+        await click('#nc_delete');
+        await idle();
+    }
+    assert.equal(await value('#nc_project'), '');
+    await click('#nc_tools');
+    const chooser = page.waitForEvent('filechooser');
+    await click('#nc_restore');
+    await (await chooser).setFiles({ name: 'portable.json', mimeType: 'application/json', buffer: bytes });
+    await idle();
+    assert.equal((await get(await value('#nc_project'))).source, original.source);
+    assert.equal(await page.locator('#nc_project option').count(), 1);
+    console.log('PASS empty shelf and file chooser restore');
+    await click('#nc_close');
+    await page.fill('[data-nc-setting="summaryBudgetChars"]', '0');
+    assert.equal(await page.evaluate(() => host.extensionSettings.novel_continuation.summaryBudgetChars), 0);
+    assert.deepEqual(errors, []);
+    console.log('PASS backup round-trip, invalid files and zero budget');
+}
+
+(async () => {
+    const browser = await chromium.launch({ channel: process.env.NC_CHROME || undefined });
+    try { await check(browser); }
+    finally { await browser.close(); }
+})().catch(e => { console.error(e); process.exitCode = 1; });

@@ -81,6 +81,7 @@ function settings() {
     const s = all[MODULE];
     for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
         if (s[k] === undefined) s[k] = v;
+        if (typeof v === 'number' && (!Number.isSafeInteger(s[k]) || s[k] < (k === 'summaryBudgetChars' ? 0 : 1))) s[k] = v;
     }
     return s;
 }
@@ -115,7 +116,7 @@ function tailText(str, n) {
 }
 
 function notify(type, msg) {
-    if (window.toastr) window.toastr[type](msg, '小说续写');
+    if (window.toastr) window.toastr[type](msg, '小说续写', { escapeHtml: true });
     else console.log(`[${MODULE}] ${type}: ${msg}`);
 }
 
@@ -130,8 +131,8 @@ async function decodeFile(file) {
     return text.replace(/^﻿/, '').replace(/\r\n?/g, '\n');
 }
 
-function download(filename, text) {
-    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+function download(filename, text, mime = 'text/plain') {
+    const blob = new Blob([text], { type: mime + ';charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -148,31 +149,127 @@ let dbPromise = null;
 function db() {
     if (!dbPromise) {
         dbPromise = new Promise((resolve, reject) => {
-            const req = indexedDB.open(DB_NAME, 1);
-            req.onupgradeneeded = () => req.result.createObjectStore(STORE, { keyPath: 'id' });
-            req.onsuccess = () => resolve(req.result);
-            req.onerror = () => reject(req.error);
+            const req = indexedDB.open(DB_NAME, 2);
+            req.onupgradeneeded = event => {
+                const d = req.result;
+                const projects = event.oldVersion ? req.transaction.objectStore(STORE)
+                    : d.createObjectStore(STORE, { keyPath: 'id' });
+                const sources = d.createObjectStore('sources');
+                const shelf = d.createObjectStore('shelf', { keyPath: 'id' });
+                // 同一升级事务内迁移，任何写入失败都会回滚到旧版本。
+                if (event.oldVersion === 1) {
+                    const scan = projects.openCursor();
+                    scan.onsuccess = () => {
+                        const cursor = scan.result;
+                        if (!cursor) return;
+                        const { source, ...p } = cursor.value;
+                        if (!Number.isSafeInteger(p.chunkChars) || p.chunkChars < 1) p.chunkChars = DEFAULT_SETTINGS.chunkChars;
+                        sources.add(source, p.id);
+                        shelf.add({ id: p.id, title: p.title, updatedAt: p.updatedAt });
+                        cursor.update(p);
+                        cursor.continue();
+                    };
+                }
+            };
+            req.onblocked = () => notify('warning', '请关闭其他打开旧版续写插件的标签页，再继续升级');
+            req.onsuccess = () => {
+                const d = req.result;
+                d.onversionchange = () => { d.close(); dbPromise = null; };
+                resolve(d);
+            };
+            req.onerror = () => { dbPromise = null; reject(req.error); };
         });
     }
     return dbPromise;
 }
 
-async function idb(mode, fn) {
+async function idb(names, mode, action) {
     const d = await db();
     return new Promise((resolve, reject) => {
-        const tx = d.transaction(STORE, mode);
-        const req = fn(tx.objectStore(STORE));
-        tx.oncomplete = () => resolve(req?.result);
-        tx.onerror = () => reject(tx.error);
+        const tx = d.transaction(names, mode);
+        tx.onabort = () => reject(tx.error || new Error('数据库事务已取消'));
+        try {
+            const result = action(...names.map(name => tx.objectStore(name)));
+            tx.oncomplete = () => resolve(result?.());
+        } catch (error) {
+            tx.abort();
+            reject(error);
+        }
     });
 }
 
 const store = {
-    all: () => idb('readonly', s => s.getAll()),
-    get: id => idb('readonly', s => s.get(id)),
-    put: p => { p.updatedAt = Date.now(); return idb('readwrite', s => s.put(p)); },
-    del: id => idb('readwrite', s => s.delete(id)),
+    all: () => idb(['shelf'], 'readonly', shelf => {
+        const req = shelf.getAll();
+        return () => req.result;
+    }),
+    get: id => idb([STORE, 'sources'], 'readonly', (projects, sources) => {
+        const p = projects.get(id);
+        const source = sources.get(id);
+        return () => p.result && { ...p.result, source: source.result };
+    }),
+    put(p, { sourceChanged = false, create = false } = {}) {
+        p.updatedAt = Date.now();
+        const names = [STORE, 'shelf'];
+        if (sourceChanged || create) names.push('sources');
+        return idb(names, 'readwrite', (projects, shelf, sources) => {
+            const { source, ...data } = p;
+            const method = create ? 'add' : 'put';
+            projects[method](data);
+            shelf[method]({ id: p.id, title: p.title, updatedAt: p.updatedAt });
+            sources?.[method](source, p.id);
+        });
+    },
+    del: id => idb([STORE, 'shelf', 'sources'], 'readwrite', (...tables) => {
+        for (const table of tables) table.delete(id);
+    }),
 };
+
+let saveTimer;
+let revision = 0;
+let pendingSave = Promise.resolve();
+let dirty = false;
+let sourceDirty = false;
+
+function markDirty() {
+    dirty = true;
+    revision++;
+    $('#nc_save_status').text('待保存');
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => flushEdits().catch(reportError), 500);
+}
+
+function reportError(error) {
+    notify('error', error.message || '操作失败，请重试');
+}
+
+async function flushEdits() {
+    clearTimeout(saveTimer);
+    if (!dirty) return pendingSave;
+    const version = revision;
+    const p = current;
+    dirty = false;
+    $('#nc_save_status').text('保存中');
+    pendingSave = store.put(p, { sourceChanged: sourceDirty }).then(() => {
+        if (revision === version) {
+            sourceDirty = false;
+            $('#nc_save_status').text('已保存');
+        }
+    }).catch(error => {
+        if (current === p && version === revision) {
+            dirty = true;
+            $('#nc_save_status').text('保存失败');
+        }
+        throw error;
+    });
+    return pendingSave;
+}
+
+function saveNow(changed = false) {
+    sourceDirty ||= changed;
+    markDirty();
+    return flushEdits();
+}
 
 function newProject(title, source) {
     return {
@@ -188,6 +285,36 @@ function newProject(title, source) {
         createdAt: Date.now(),
         updatedAt: Date.now(),
     };
+}
+
+// ---------------------------------------------------------------- project backup
+
+function readBackup(json) {
+    let data;
+    try { data = JSON.parse(json); }
+    catch { throw new Error('JSON 文件无法解析，请选择完整项目备份'); }
+    const p = data?.project;
+    const strings = (obj, fields) => fields.every(k => typeof obj?.[k] === 'string');
+    if (data?.format !== DB_NAME || data.version !== 1) throw new Error('无法识别备份格式或版本');
+    if (!strings(p, ['id', 'title', 'source', 'bible', 'style', 'outline'])
+        || !Number.isSafeInteger(p.chunkChars) || p.chunkChars <= 0
+        || !Number.isFinite(p.createdAt) || !Number.isFinite(p.updatedAt)
+        || (p.draft !== undefined && typeof p.draft !== 'string')
+        || !Array.isArray(p.summaries) || !Array.isArray(p.continuations)
+        || !p.summaries.every(x => x === null || strings(x, ['title', 'text']))
+        || !p.continuations.every(c => strings(c, ['id', 'title', 'text', 'summary', 'direction'])
+            && Number.isFinite(c.createdAt) && (c.stale === undefined || typeof c.stale === 'boolean'))) {
+        throw new Error('备份数据不完整，未导入');
+    }
+    // 仅恢复项目字段，不导入任何宿主设置。
+    const { title, source, chunkChars, summaries, bible, style, outline, continuations, createdAt, draft } = p;
+    return { id: uid(), title: title + '（恢复）', source, chunkChars, summaries, bible, style,
+        outline, continuations, createdAt, updatedAt: Date.now(), draft: draft ?? '' };
+}
+
+function backupProject(p) {
+    const json = JSON.stringify({ format: DB_NAME, version: 1, project: p });
+    download(p.title + '_项目.json', json, 'application/json');
 }
 
 // ---------------------------------------------------------------- text segmentation
@@ -210,8 +337,8 @@ function splitChapters(text) {
 }
 
 /** 把章节打包成不超过 maxChars 的段；超长章节按长度硬切。 */
-function buildChunks(text, maxChars) {
-    const chapters = splitChapters(text);
+function buildChunks(text, maxChars, chapters = splitChapters(text)) {
+    if (!Number.isSafeInteger(maxChars) || maxChars < 1) throw new Error('分段长度无效');
     const chunks = [];
     let cur = null;
     const flush = () => { if (cur) { chunks.push(cur); cur = null; } };
@@ -246,46 +373,53 @@ function isObjectStyleGenerateRaw(fn) {
     // 新版 ST: generateRaw({ prompt, systemPrompt, responseLength, ... })
     // 旧版 ST: generateRaw(prompt, api, instructOverride, quietToLoud, systemPrompt, responseLength)
     const src = Function.prototype.toString.call(fn);
-    return /^\s*(async\s+)?(function\s*[\w$]*\s*)?\(\s*\{/.test(src);
+    return /^\s*(?:async\s+)?(?:function\s*)?(?:[\w$]+\s*)?\(\s*\{/.test(src);
 }
 
+let modelPending = false;
 async function callModel(prompt, { system = '', responseLength } = {}) {
     if (abortFlag) throw new Error('已中止');
-    const { generateRaw } = ctx();
+    const { generateRaw, generateRawData } = ctx();
     if (typeof generateRaw !== 'function') throw new Error('当前 SillyTavern 版本没有 generateRaw，请升级');
-
-    let out;
-    if (isObjectStyleGenerateRaw(generateRaw)) {
-        out = await generateRaw({ prompt, systemPrompt: system, responseLength });
-    } else {
-        out = await generateRaw(prompt, null, false, false, system, responseLength);
+    modelPending = true;
+    try {
+        // 新版宿主还提供 generateRawData，包装或绑定后的函数无法可靠地检查形参。
+        const objectMode = typeof generateRawData === 'function' || isObjectStyleGenerateRaw(generateRaw);
+        const raw = objectMode
+            ? await generateRaw({ prompt, systemPrompt: system, responseLength })
+            : await generateRaw(prompt, null, false, false, system, responseLength);
+        const out = String(raw ?? '').trim();
+        if (!out) throw new Error('模型返回为空，请检查 API 连接或是否被过滤');
+        return out;
+    } finally {
+        modelPending = false;
+        if (abortFlag) throw new Error('已中止');
     }
-    if (abortFlag) throw new Error('已中止');
-    out = String(out ?? '').trim();
-    if (!out) throw new Error('模型返回为空，请检查 API 连接或是否被过滤');
-    return out;
 }
 
 function stopAll() {
+    if (!busy || abortFlag) return;
     abortFlag = true;
-    try { ctx().stopGeneration?.(); } catch { /* ignore */ }
+    setProgress('正在停止，等待当前请求结束…');
+    if (modelPending) {
+        try { ctx().stopGeneration?.(); } catch { /* 旧版宿主可能不支持取消 */ }
+    }
 }
 
 async function runTask(label, fn) {
-    if (busy) { notify('warning', '已有任务在运行'); return; }
+    if (busy || switching) return notify('warning', '已有任务在运行');
     busy = true;
     abortFlag = false;
     setBusyUI(true, label);
     try {
+        await flushEdits();
         await fn();
     } catch (e) {
-        console.error(`[${MODULE}]`, e);
         notify(e.message === '已中止' ? 'info' : 'error', `${label}：${e.message}`);
     } finally {
         busy = false;
         abortFlag = false;
         setBusyUI(false);
-        await refresh();
     }
 }
 
@@ -293,23 +427,48 @@ async function runTask(label, fn) {
 
 let current = null; // 当前打开的项目
 
+let indexCache;
+function sourceIndex(p) {
+    if (indexCache?.source !== p.source) {
+        indexCache = { source: p.source, chapters: splitChapters(p.source), count: countChars(p.source) };
+    }
+    return indexCache;
+}
+
 function getChunks(p) {
-    return buildChunks(p.source, p.chunkChars || settings().chunkChars);
+    const index = sourceIndex(p);
+    const size = p.chunkChars || settings().chunkChars;
+    if (index.size !== size) {
+        index.chunks = buildChunks(p.source, size, index.chapters);
+        index.size = size;
+    }
+    return index.chunks;
+}
+
+function replaceSource(p, text, append) {
+    const before = append ? getChunks(p) : [];
+    p.source = append ? p.source + '\n\n' + text : text;
+    const after = getChunks(p);
+    let keep = 0;
+    while (keep < before.length && before[keep].start === after[keep]?.start
+        && before[keep].end === after[keep].end) keep++;
+    p.summaries.length = Math.min(keep, p.summaries.length);
 }
 
 async function summarizeOriginal() {
     const p = current;
     if (!p?.source) return notify('warning', '请先导入原文');
     const s = settings();
-    if (p.chunkChars !== s.chunkChars && p.summaries.length) {
-        const ok = await confirmPopup(`分段字数已从 ${p.chunkChars} 改为 ${s.chunkChars}，需要清空已有摘要重新开始。继续吗？`);
-        if (!ok) return;
-        p.summaries = [];
-    }
-    p.chunkChars = s.chunkChars;
-    const chunks = getChunks(p);
-
     await runTask('分段摘要', async () => {
+        if (p.chunkChars !== s.chunkChars) {
+            if (p.summaries.length && !(await confirmPopup('分段字数已改变，清空现有摘要重新开始吗？'))) return;
+            p.summaries = [];
+            p.chunkChars = s.chunkChars;
+            renderSummaries();
+            await saveNow();
+        }
+        const chunks = getChunks(p);
+        let done = p.summaries.filter(x => x?.text).length;
         for (let i = 0; i < chunks.length; i++) {
             if (p.summaries[i]?.text) continue;
             setProgress(`分段摘要 ${i + 1}/${chunks.length}：${chunks[i].title}`);
@@ -318,8 +477,9 @@ async function summarizeOriginal() {
                 responseLength: s.utilityResponseTokens,
             });
             p.summaries[i] = { title: chunks[i].title, text: sum };
-            await store.put(p);
-            renderSummaries();
+            $('#nc_summaries .nc_item_block').eq(i).replaceWith(summaryRow(chunks[i], i));
+            $('#nc_sum_progress').text(`（${++done}/${chunks.length}）`);
+            await saveNow();
         }
         notify('success', `分段摘要完成，共 ${chunks.length} 段`);
     });
@@ -327,47 +487,56 @@ async function summarizeOriginal() {
 
 /** 摘要太多时分层压缩，直到总长度落进 limit。 */
 async function compressToLimit(title, items, limit) {
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('档案输入上限无效');
     let level = items.map(x => `【${x.title}】\n${x.text}`);
-    let round = 1;
-    while (level.join('\n\n').length > limit) {
+    for (let round = 1; level.join('\n\n').length > limit; round++) {
+        const previous = level.join('\n\n').length;
         const groups = [];
-        let buf = [];
-        let len = 0;
-        for (const t of level) {
-            if (len + t.length > limit / 2 && buf.length) { groups.push(buf); buf = []; len = 0; }
-            buf.push(t);
-            len += t.length;
+        let group = '';
+        for (let item of level) {
+            if (group && group.length + 2 + item.length > limit) {
+                groups.push(group);
+                group = '';
+            }
+            while (item.length > limit) {
+                groups.push(item.slice(0, limit));
+                item = item.slice(limit);
+            }
+            group = group ? group + '\n\n' + item : item;
         }
-        if (buf.length) groups.push(buf);
-        if (groups.length === level.length) break; // 无法再合并
-
+        if (group) groups.push(group);
         const next = [];
-        for (let i = 0; i < groups.length; i++) {
+        for (const [i, text] of groups.entries()) {
             setProgress(`压缩摘要 第${round}轮 ${i + 1}/${groups.length}`);
-            next.push(await callModel(PROMPTS.compressSummaries(title, groups[i].join('\n\n')), {
+            const out = await callModel(PROMPTS.compressSummaries(title, text), {
                 responseLength: settings().utilityResponseTokens,
-            }));
+            });
+            next.push(`【第${i + 1}阶段】\n${out}`);
         }
-        level = next.map((t, i) => `【第${i + 1}阶段】\n${t}`);
-        round++;
+        level = next;
+        if (level.join('\n\n').length >= previous || (round >= 10 && level.join('\n\n').length > limit)) {
+            throw new Error('摘要压缩未达到上限，请缩短摘要或提高档案输入上限');
+        }
     }
     return level.join('\n\n');
 }
 
 async function buildBible() {
     const p = current;
+    if (!p) return notify('warning', '请先导入原文');
     const sums = p.summaries.filter(x => x?.text);
     if (!sums.length) return notify('warning', '请先做分段摘要');
     const total = getChunks(p).length;
     if (sums.length < total) {
         const ok = await confirmPopup(`摘要只完成了 ${sums.length}/${total} 段，确定用现有摘要生成档案吗？`);
-        if (!ok) return;
+        if (!ok || p !== current) return;
     }
     await runTask('生成故事档案', async () => {
         const merged = await compressToLimit(p.title, sums, settings().bibleInputChars);
         setProgress('生成故事档案…');
         p.bible = await callModel(PROMPTS.bible(p.title, merged), { responseLength: settings().utilityResponseTokens * 2 });
-        await store.put(p);
+        $('#nc_bible').val(p.bible);
+        await saveNow();
         notify('success', '故事档案已生成，可手动修改');
     });
 }
@@ -383,7 +552,8 @@ async function analyzeStyle() {
             ? p.source
             : p.source.slice(Math.floor(len * 0.1), Math.floor(len * 0.1) + 5000) + '\n……\n' + tailText(p.source, 7000);
         p.style = await callModel(PROMPTS.style(p.title, sample), { responseLength: settings().utilityResponseTokens });
-        await store.put(p);
+        $('#nc_style').val(p.style);
+        await saveNow();
         notify('success', '文风分析完成');
     });
 }
@@ -393,16 +563,28 @@ function fullText(p) {
     return cont ? `${p.source}\n\n${cont}` : p.source;
 }
 
-/** 组装续写用的前情摘要：原文后段摘要 + 已续写章节摘要，从后往前填满预算。 */
+function recentText(p, n) {
+    let result = '';
+    for (let i = p.continuations.length - 1; i >= 0 && result.length < n; i--) {
+        result = p.continuations[i].text.slice(-n) + (result ? '\n\n' + result : '');
+    }
+    if (result.length < n) result = p.source.slice(-n) + (result ? '\n\n' + result : '');
+    return tailText(result, n);
+}
+
 function recentSummaries(p, budget) {
+    if (!budget) return '';
     const items = [
         ...p.summaries.filter(x => x?.text).map(x => `【原文·${x.title}】${x.text}`),
-        ...p.continuations.filter(c => c.summary).map(c => `【续写·${c.title}】${c.summary}`),
+        ...p.continuations.filter(c => c.summary && !c.stale).map(c => `【续写·${c.title}】${c.summary}`),
     ];
     const picked = [];
     let used = 0;
     for (let i = items.length - 1; i >= 0; i--) {
-        if (used + items[i].length > budget) break;
+        if (used + items[i].length + picked.length > budget) {
+            if (!picked.length) picked.push(items[i].slice(0, budget));
+            break;
+        }
         picked.unshift(items[i]);
         used += items[i].length;
     }
@@ -417,18 +599,23 @@ function buildContinuationPrompt(p, direction) {
     const sums = recentSummaries(p, s.summaryBudgetChars);
     if (sums) parts.push(`【前情摘要】\n${sums}`);
     if (p.outline) parts.push(`【后续大纲】\n${p.outline}`);
-    parts.push(`【最近正文】\n${tailText(fullText(p), s.recentTextChars)}`);
+    parts.push(`【最近正文】\n${recentText(p, s.recentTextChars)}`);
     parts.push(`【本章要求】
 ${direction ? direction + '\n' : ''}请紧接最近正文，续写下一章，约 ${s.targetChapterLength} 字。第一行写章节标题（格式：第X章 标题，章节序号接着上一章），之后是正文。`);
     return parts.join('\n\n');
 }
 
-function parseChapter(raw) {
+function chapterTitle(line) {
+    const clean = line.trim().replace(/^#+\s*/, '');
+    CHAPTER_RE.lastIndex = 0;
+    return CHAPTER_RE.test(clean) || /^续写第\d+章/.test(clean) ? clean : '';
+}
+
+function parseChapter(raw, number) {
     const text = raw.replace(/^```\w*\n?|```$/g, '').trim();
-    const firstLine = text.split('\n')[0].trim();
-    const looksLikeTitle = firstLine.length <= 40 && /第.+[章回节]|^[#\s]*\S.{0,30}$/.test(firstLine) && text.includes('\n');
-    const title = looksLikeTitle ? firstLine.replace(/^#+\s*/, '') : `续写第${current.continuations.length + 1}章`;
-    return { title, text: looksLikeTitle ? text.replace(/^#+\s*/, '') : `${title}\n\n${text}` };
+    const title = text.includes('\n') && chapterTitle(text.split('\n', 1)[0]);
+    if (title) return { title, text: text.replace(/^#+\s*/, '') };
+    return { title: `续写第${number}章`, text: `续写第${number}章\n\n${text}` };
 }
 
 async function continueChapter({ replaceIndex = null } = {}) {
@@ -436,49 +623,56 @@ async function continueChapter({ replaceIndex = null } = {}) {
     if (!p?.source) return notify('warning', '请先导入原文');
     const direction = $('#nc_direction').val().trim();
     const s = settings();
-
     await runTask('续写', async () => {
-        // 重写某章时，只用它之前的内容作为上下文
-        const saved = p.continuations;
-        if (replaceIndex !== null) p.continuations = saved.slice(0, replaceIndex);
-        const prompt = buildContinuationPrompt(p, direction);
-        p.continuations = saved;
-
-        setProgress(replaceIndex !== null ? `重写第 ${replaceIndex + 1} 章…` : '续写中…');
+        const index = replaceIndex ?? p.continuations.length;
+        const prompt = buildContinuationPrompt({ ...p, continuations: p.continuations.slice(0, index) }, direction);
+        setProgress(replaceIndex !== null ? `重写第 ${index + 1} 章…` : '续写中…');
         const raw = await callModel(prompt, { system: s.systemPrompt, responseLength: s.responseTokens });
-        const ch = parseChapter(raw);
-
-        setProgress('为新章节写摘要…');
-        let summary = '';
+        const ch = parseChapter(raw, index + 1);
+        const entry = { id: uid(), ...ch, summary: '', direction, createdAt: Date.now() };
+        p.continuations[index] = entry;
+        p.draft = '';
+        $('#nc_direction').val('');
+        renderContinuations(index);
+        renderStats();
+        await saveNow();
+        if (abortFlag) return;
+        setProgress('正文已保存，正在生成摘要…');
         try {
-            summary = await callModel(PROMPTS.continuationSummary(p.title, ch.text, Math.round(s.summaryLength / 2)), {
-                responseLength: s.utilityResponseTokens,
-            });
+            entry.summary = await summarizeChapter(entry);
         } catch (e) {
-            if (e.message === '已中止') throw e;
-            notify('warning', `章节已写好，但摘要失败：${e.message}`);
+            notify(e.message === '已中止' ? 'info' : 'warning', '正文已保存，可稍后重做摘要。' + e.message);
+            return;
         }
-
-        const entry = { id: uid(), title: ch.title, text: ch.text, summary, direction, createdAt: Date.now() };
-        if (replaceIndex !== null) p.continuations[replaceIndex] = entry;
-        else p.continuations.push(entry);
-        await store.put(p);
+        updateSummaryUI(index);
+        await saveNow();
         notify('success', `已完成：${ch.title}（${countChars(ch.text)} 字）`);
+    });
+}
+
+function summarizeChapter(c) {
+    const s = settings();
+    return callModel(PROMPTS.continuationSummary(current.title, c.text, Math.round(s.summaryLength / 2)), {
+        responseLength: s.utilityResponseTokens,
     });
 }
 
 async function generateOutline() {
     const p = current;
     if (!p?.source) return notify('warning', '请先导入原文');
-    const n = Number(await inputPopup('要规划后续多少章？', '10')) || 10;
+    const answer = await inputPopup('要规划后续多少章？', '10');
+    if (answer == null || answer === false || p !== current) return;
+    const n = Number(answer);
+    if (!Number.isSafeInteger(n) || n < 1) return notify('warning', '请输入正整数章数');
     await runTask('生成大纲', async () => {
         setProgress('生成后续大纲…');
-        const recent = recentSummaries(p, settings().summaryBudgetChars) || tailText(fullText(p), 6000);
+        const recent = recentSummaries(p, settings().summaryBudgetChars) || recentText(p, 6000);
         const outline = await callModel(PROMPTS.outline(p.title, p.bible, recent, n), {
             responseLength: settings().utilityResponseTokens * 2,
         });
         p.outline = outline;
-        await store.put(p);
+        $('#nc_outline').val(p.outline);
+        await saveNow();
         notify('success', '大纲已生成，可以手动修改后再续写');
     });
 }
@@ -516,20 +710,26 @@ async function showTextPopup(title, text) {
 
 const PANEL_HTML = `
 <div id="nc_overlay" style="display:none">
-  <div id="nc_panel">
+  <div id="nc_panel" role="dialog" aria-modal="true" aria-label="小说续写工作台">
     <div class="nc_header">
       <b class="nc_logo"><i class="fa-solid fa-feather-pointed"></i> 太监小说续写</b>
-      <select id="nc_project" class="text_pole"></select>
+      <select id="nc_project" class="text_pole" aria-label="当前项目"></select>
+      <button type="button" class="menu_button" id="nc_tools" aria-controls="nc_actions" aria-expanded="false">项目 <i class="fa-solid fa-chevron-down"></i></button>
+      <button type="button" class="menu_button" id="nc_close" aria-label="关闭工作台">关闭</button>
+    </div>
+    <div id="nc_actions" hidden>
       <div class="menu_button" id="nc_new" title="新建项目（导入 txt）"><i class="fa-solid fa-file-import"></i> 导入</div>
-      <div class="menu_button" id="nc_rename" title="重命名"><i class="fa-solid fa-pen"></i></div>
-      <div class="menu_button" id="nc_delete" title="删除项目"><i class="fa-solid fa-trash"></i></div>
-      <div class="menu_button" id="nc_export" title="导出 txt"><i class="fa-solid fa-download"></i> 导出</div>
-      <div class="nc_spacer"></div>
-      <div class="menu_button" id="nc_close" title="关闭"><i class="fa-solid fa-xmark"></i></div>
+      <div class="menu_button" id="nc_rename"><i class="fa-solid fa-pen"></i> 重命名</div>
+      <div class="menu_button" id="nc_export"><i class="fa-solid fa-download"></i> 续写 TXT</div>
+      <div class="menu_button" id="nc_export_full"><i class="fa-solid fa-download"></i> 全文 TXT</div>
+      <div class="menu_button" id="nc_backup">备份 JSON</div>
+      <div class="menu_button" id="nc_restore">恢复 JSON</div>
+      <div class="menu_button" id="nc_delete"><i class="fa-solid fa-trash"></i> 删除项目</div>
       <input type="file" id="nc_file" accept=".txt,text/plain" hidden>
+      <input type="file" id="nc_backup_file" accept=".json,application/json" hidden>
     </div>
 
-    <div id="nc_busy" style="display:none">
+    <div id="nc_busy" role="status" style="display:none">
       <i class="fa-solid fa-spinner fa-spin"></i> <span id="nc_progress"></span>
       <div class="menu_button" id="nc_stop"><i class="fa-solid fa-stop"></i> 停止</div>
     </div>
@@ -538,11 +738,12 @@ const PANEL_HTML = `
       <div class="nc_tab active" data-tab="source">① 原文</div>
       <div class="nc_tab" data-tab="analysis">② 分析</div>
       <div class="nc_tab" data-tab="write">③ 续写</div>
+      <small id="nc_save_status" role="status"></small>
     </div>
 
     <div class="nc_body">
       <div class="nc_page" data-page="source">
-        <div id="nc_empty">还没有项目。点上面的「导入」选一个 txt 文件，或者在下面粘贴原文后点「用粘贴内容新建」。</div>
+        <div id="nc_empty">从「项目」导入 TXT 或恢复 JSON 备份，也可以在下面粘贴原文新建。</div>
         <div id="nc_stats" class="nc_note"></div>
         <label>原文结尾预览（续写会从这里接上）</label>
         <pre id="nc_source_tail" class="nc_pre"></pre>
@@ -621,54 +822,78 @@ const SETTINGS_HTML = `
   </div>
 </div>`;
 
+let switching = false;
+
+function lockPanel(on) {
+    $('#nc_project, #nc_file, #nc_backup_file, #nc_tools').prop('disabled', on);
+    $('#nc_panel textarea, #nc_direction').prop('readOnly', on);
+    $('#nc_panel .nc_body .menu_button, #nc_actions .menu_button').toggleClass('disabled', on);
+}
+
 function setBusyUI(on, label = '') {
     $('#nc_busy').toggle(on);
     if (on) $('#nc_progress').text(label);
-    $('#nc_panel .nc_body .menu_button, #nc_new, #nc_delete, #nc_project').toggleClass('disabled', on);
+    lockPanel(on);
 }
 
 function setProgress(text) {
     $('#nc_progress').text(text);
 }
 
-async function loadProject(id) {
-    current = id ? await store.get(id) : null;
-    settings().lastProjectId = current?.id ?? null;
-    saveSettings();
+async function changeProject(action) {
+    if (busy || switching) return;
+    switching = true;
+    lockPanel(true);
+    try {
+        await flushEdits();
+        await action();
+    } catch (e) {
+        $('#nc_project').val(current?.id || '');
+        reportError(e);
+    } finally {
+        switching = false;
+        lockPanel(false);
+    }
 }
 
-async function refresh() {
+async function refresh(id = current?.id) {
     const projects = (await store.all()).sort((a, b) => b.updatedAt - a.updatedAt);
-    if (current) current = projects.find(p => p.id === current.id) || null;
-    if (!current && projects.length) current = projects[0];
-
+    const target = projects.find(p => p.id === id) || projects[0];
+    if (target?.id !== current?.id) {
+        current = target ? await store.get(target.id) : null;
+        indexCache = null;
+        $('#nc_save_status').text('');
+        $('#nc_panel .nc_body').scrollTop(0);
+    }
+    settings().lastProjectId = current?.id ?? null;
+    saveSettings();
     const $sel = $('#nc_project').empty();
     if (!projects.length) $sel.append('<option value="">（无项目）</option>');
     for (const p of projects) {
         $sel.append(`<option value="${esc(p.id)}" ${p.id === current?.id ? 'selected' : ''}>${esc(p.title)}</option>`);
     }
-
     $('#nc_empty').toggle(!current);
     $('#nc_bible').val(current?.bible || '');
     $('#nc_style').val(current?.style || '');
     $('#nc_outline').val(current?.outline || '');
-
+    $('#nc_direction').val(current?.draft || '');
     renderSource();
     renderSummaries();
     renderContinuations();
 }
 
+function renderStats() {
+    if (!current) return $('#nc_stats').text('');
+    const { count, chapters } = sourceIndex(current);
+    $('#nc_stats').text(`原文 ${count.toLocaleString()} 字，识别到 ${chapters.length} 个章节；已续写 ${current.continuations.length} 章。`);
+}
+
 function renderSource() {
     const p = current;
-    if (!p) {
-        $('#nc_stats').text('');
-        $('#nc_source_tail').text('');
-        $('#nc_chapters').empty();
-        return;
-    }
-    const chapters = splitChapters(p.source);
-    $('#nc_stats').text(`原文 ${countChars(p.source).toLocaleString()} 字，识别到 ${chapters.length} 个章节；已续写 ${p.continuations.length} 章。`);
-    $('#nc_source_tail').text(tailText(p.source, 1500));
+    renderStats();
+    $('#nc_source_tail').text(tailText(p?.source, 1500));
+    if (!p) return $('#nc_chapters').empty();
+    const { chapters } = sourceIndex(p);
     const list = chapters.length > 300
         ? [...chapters.slice(0, 100), { title: `…… 省略 ${chapters.length - 200} 章 ……`, start: 0, end: 0 }, ...chapters.slice(-100)]
         : chapters;
@@ -677,68 +902,117 @@ function renderSource() {
     ).join(''));
 }
 
-function renderSummaries() {
-    const p = current;
-    if (!p) { $('#nc_summaries').empty(); $('#nc_sum_progress').text(''); return; }
-    const chunks = getChunks(p);
-    const done = p.summaries.filter(x => x?.text).length;
-    $('#nc_sum_progress').text(`（${done}/${chunks.length}）`);
-    $('#nc_summaries').html(chunks.map((c, i) => {
-        const s = p.summaries[i];
-        return `<details class="nc_item_block ${s?.text ? 'done' : ''}">
-          <summary>${s?.text ? '✓' : '○'} ${i + 1}. ${esc(c.title)}</summary>
-          ${s?.text ? `<textarea class="text_pole nc_sum_edit" data-index="${i}" rows="5">${esc(s.text)}</textarea>` : '<small>未摘要</small>'}
-        </details>`;
-    }).join(''));
+function summaryRow(chunk, i) {
+    const s = current.summaries[i];
+    return `<details class="nc_item_block ${s?.text ? 'done' : ''}">
+        <summary>${s?.text ? '✓' : '○'} ${i + 1}. ${esc(chunk.title)}</summary>
+        ${s ? `<textarea class="text_pole nc_sum_edit" data-index="${i}" rows="5">${esc(s.text)}</textarea>` : '<small>未摘要</small>'}
+    </details>`;
 }
 
-function renderContinuations() {
-    const p = current;
-    if (!p) { $('#nc_continuations').empty(); $('#nc_cont_stats').text(''); return; }
-    const total = p.continuations.reduce((n, c) => n + countChars(c.text), 0);
-    $('#nc_cont_stats').text(p.continuations.length ? `（${p.continuations.length} 章，${total.toLocaleString()} 字）` : '');
-    $('#nc_continuations').html(p.continuations.map((c, i) => `
-      <details class="nc_chapter" ${i === p.continuations.length - 1 ? 'open' : ''}>
-        <summary><b>${esc(c.title)}</b> <small>${countChars(c.text)} 字</small></summary>
+function renderSummaries() {
+    if (!current) { $('#nc_summaries').empty(); $('#nc_sum_progress').text(''); return; }
+    const chunks = getChunks(current);
+    const done = current.summaries.filter(x => x?.text).length;
+    $('#nc_sum_progress').text(`（${done}/${chunks.length}）`);
+    $('#nc_summaries').html(chunks.map(summaryRow).join(''));
+}
+
+function summaryStatus(c) {
+    return c.stale ? '摘要待更新，暂不引用' : c.summary ? '' : '暂无摘要';
+}
+
+function updateSummaryUI(i) {
+    const c = current.continuations[i];
+    const row = $('#nc_continuations .nc_chapter').eq(i);
+    row.find('.nc_summary_status').text(summaryStatus(c));
+    row.find('.nc_cont_summary').val(c.summary);
+}
+
+function mountEditor(row) {
+    if (!row.open || row.querySelector('textarea')) return;
+    const i = Number(row.dataset.index);
+    const c = current.continuations[i];
+    $(row).append(`
         <textarea class="text_pole nc_cont_text" data-index="${i}" rows="16">${esc(c.text)}</textarea>
         <label>本章摘要（用于后续章节的记忆）</label>
         <textarea class="text_pole nc_cont_summary" data-index="${i}" rows="3">${esc(c.summary)}</textarea>
         <div class="nc_row">
-          <div class="menu_button nc_regen" data-index="${i}"><i class="fa-solid fa-rotate"></i> 重写本章</div>
-          <div class="menu_button nc_resum" data-index="${i}"><i class="fa-solid fa-list"></i> 重做摘要</div>
-          <div class="menu_button nc_del_ch" data-index="${i}"><i class="fa-solid fa-trash"></i> 删除</div>
-        </div>
+          <div class="menu_button nc_regen" data-index="${i}">重写本章</div>
+          <div class="menu_button nc_resum" data-index="${i}">重做摘要</div>
+          <div class="menu_button nc_del_ch" data-index="${i}">删除</div>
+        </div>`);
+    if (busy || switching) lockPanel(true);
+}
+
+let chapterChars = 0;
+function updateChapterCount(total) {
+    chapterChars = total;
+    const count = current?.continuations.length;
+    $('#nc_cont_stats').text(count ? `（${count} 章，${total.toLocaleString()} 字）` : '');
+}
+
+function renderContinuations(openIndex = current?.continuations.length - 1) {
+    const list = current?.continuations || [];
+    const lengths = list.map(c => countChars(c.text));
+    updateChapterCount(lengths.reduce((n, length) => n + length, 0));
+    $('#nc_continuations').html(list.map((c, i) => `
+      <details class="nc_chapter" data-index="${i}" ${i === openIndex ? 'open' : ''}>
+        <summary><b>${esc(c.title)}</b> <small>${lengths[i]} 字</small>
+          <small class="nc_summary_status">${summaryStatus(c)}</small></summary>
       </details>`).join(''));
+    const row = document.querySelector('#nc_continuations details[open]');
+    if (row) mountEditor(row);
+}
+
+function fitViewport() {
+    const overlay = document.getElementById('nc_overlay');
+    const viewport = window.visualViewport;
+    overlay.style.setProperty('--nc-height', (viewport?.height ?? window.innerHeight) + 'px');
+    overlay.style.setProperty('--nc-top', (viewport?.offsetTop ?? 0) + 'px');
+    const header = overlay.querySelector('.nc_header');
+    overlay.style.setProperty('--nc-header-height', (header.offsetTop + header.offsetHeight) + 'px');
+}
+
+function showActions(open) {
+    $('#nc_tools').attr('aria-expanded', String(open));
+    $('#nc_actions').prop('hidden', !open);
+}
+
+function closePanel() {
+    flushEdits().catch(reportError);
+    showActions(false);
+    $('#nc_overlay').hide();
+    window.visualViewport?.removeEventListener('resize', fitViewport);
+    window.visualViewport?.removeEventListener('scroll', fitViewport);
+    window.removeEventListener('resize', fitViewport);
 }
 
 function openPanel() {
     $('#nc_overlay').show();
-    refresh();
+    fitViewport();
+    window.visualViewport?.addEventListener('resize', fitViewport);
+    window.visualViewport?.addEventListener('scroll', fitViewport);
+    window.addEventListener('resize', fitViewport);
+    if (!current) changeProject(() => refresh(settings().lastProjectId));
 }
 
-async function importFile(file) {
-    const text = await decodeFile(file);
-    const title = file.name.replace(/\.txt$/i, '');
-    const p = newProject(title, text);
-    await store.put(p);
-    current = p;
-    settings().lastProjectId = p.id;
-    saveSettings();
-    notify('success', `已导入《${title}》，${countChars(text).toLocaleString()} 字`);
-    await refresh();
-}
-
-async function saveField(field, value) {
-    if (!current) return;
-    current[field] = value;
-    await store.put(current);
+async function createProject(p) {
+    await store.put(p, { create: true });
+    await refresh(p.id);
+    $('#nc_paste').val('');
+    notify('success', '项目已导入');
 }
 
 function bindEvents() {
     const $doc = $(document);
 
-    $doc.on('click', '#nc_close', () => $('#nc_overlay').hide());
-    $doc.on('click', '#nc_overlay', e => { if (e.target.id === 'nc_overlay') $('#nc_overlay').hide(); });
+    $doc.on('click', '#nc_tools', () => showActions($('#nc_actions').prop('hidden')));
+    $doc.on('click', '#nc_close', closePanel);
+    $doc.on('click', '#nc_overlay', e => {
+        if (e.target.id === 'nc_overlay') closePanel();
+        else if (!e.target.closest('#nc_tools')) showActions(false);
+    });
     $doc.on('click', '#nc_stop', stopAll);
 
     $doc.on('click', '.nc_tab', function () {
@@ -747,97 +1021,128 @@ function bindEvents() {
         $(this).addClass('active');
         $('.nc_page').hide();
         $(`.nc_page[data-page="${tab}"]`).show();
+        $('#nc_panel .nc_body').scrollTop(0);
     });
 
-    $doc.on('change', '#nc_project', async function () {
-        if (busy) return;
-        await loadProject($(this).val());
-        await refresh();
+    document.getElementById('nc_continuations').addEventListener('toggle', e => {
+        if (e.target.matches('.nc_chapter')) mountEditor(e.target);
+    }, true);
+    window.addEventListener('pagehide', () => flushEdits().catch(reportError));
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) flushEdits().catch(reportError);
     });
-
-    $doc.on('click', '#nc_new', () => { if (!busy) $('#nc_file').val('').trigger('click'); });
-    $doc.on('change', '#nc_file', async function () {
+    $doc.on('change', '#nc_project', function () {
+        const id = this.value;
+        changeProject(() => refresh(id));
+    });
+    $doc.on('click', '#nc_new, #nc_restore', function () {
+        if (!busy && !switching) $(this.id === 'nc_new' ? '#nc_file' : '#nc_backup_file').val('').trigger('click');
+    });
+    $doc.on('change', '#nc_file, #nc_backup_file', function () {
         const file = this.files?.[0];
-        if (file) await importFile(file);
+        if (!file) return;
+        changeProject(async () => {
+            if (this.id === 'nc_backup_file') {
+                const p = readBackup(await file.text());
+                await createProject(p);
+            } else {
+                await createProject(newProject(file.name.replace(/\.txt$/i, ''), await decodeFile(file)));
+            }
+        });
     });
-
-    $doc.on('click', '#nc_rename', async () => {
-        if (!current || busy) return;
+    $doc.on('click', '#nc_backup', () => {
+        if (!current) return notify('warning', '请先选择项目');
+        // 即使本地空间不足，仍可将内存里的最新编辑另存为备份。
+        backupProject(current);
+        flushEdits().catch(reportError);
+    });
+    $doc.on('click', '#nc_rename', () => changeProject(async () => {
+        if (!current) return;
         const name = await inputPopup('新的书名', current.title);
-        if (name && String(name).trim()) { await saveField('title', String(name).trim()); await refresh(); }
-    });
-
-    $doc.on('click', '#nc_delete', async () => {
-        if (!current || busy) return;
+        if (!name || !String(name).trim()) return;
+        current.title = String(name).trim();
+        await saveNow();
+        await refresh();
+    }));
+    $doc.on('click', '#nc_delete', () => changeProject(async () => {
+        if (!current) return;
         if (!(await confirmPopup(`删除项目《${current.title}》？原文、摘要和续写内容都会被删除，无法恢复。`))) return;
         await store.del(current.id);
         current = null;
+        indexCache = null;
         await refresh();
-    });
+    }));
 
-    $doc.on('click', '#nc_export', async () => {
+    $doc.on('click', '#nc_export, #nc_export_full', function () {
         if (!current) return;
-        const onlyNew = await confirmPopup('只导出续写部分吗？\n（选"否/取消"则导出原文 + 续写的完整版）');
+        const onlyNew = this.id === 'nc_export';
         const text = onlyNew ? current.continuations.map(c => c.text).join('\n\n') : fullText(current);
         download(`${current.title}${onlyNew ? '_续写' : '_完整'}.txt`, text);
     });
 
-    $doc.on('click', '#nc_paste_new', async () => {
+    $doc.on('click', '#nc_paste_new, #nc_paste_replace, #nc_paste_append', function () {
         const text = String($('#nc_paste').val() || '').replace(/\r\n?/g, '\n').trim();
         if (!text) return notify('warning', '粘贴框是空的');
-        const title = (await inputPopup('书名', '未命名小说')) || '未命名小说';
-        const p = newProject(String(title).trim(), text);
-        await store.put(p);
-        current = p;
-        $('#nc_paste').val('');
-        await refresh();
+        changeProject(async () => {
+            if (this.id === 'nc_paste_new') {
+                const title = await inputPopup('书名', '未命名小说');
+                if (title === false || title == null) return;
+                return createProject(newProject(String(title).trim(), text));
+            }
+            if (!current) return notify('warning', '请先选择项目');
+            const append = this.id === 'nc_paste_append';
+            if (!append && !(await confirmPopup('替换原文会清空分段摘要，其他档案与续写将保留。继续吗？'))) return;
+            replaceSource(current, text, append);
+            renderSource();
+            renderSummaries();
+            await saveNow(true);
+            $('#nc_paste').val('');
+        });
     });
 
-    $doc.on('click', '#nc_paste_replace, #nc_paste_append', async function () {
-        if (!current || busy) return notify('warning', '请先选择项目');
-        const text = String($('#nc_paste').val() || '').replace(/\r\n?/g, '\n').trim();
-        if (!text) return notify('warning', '粘贴框是空的');
-        const append = this.id === 'nc_paste_append';
-        if (!append && !(await confirmPopup('替换原文会清空已有的分段摘要，继续吗？'))) return;
-        current.source = append ? `${current.source}\n\n${text}` : text;
-        if (!append) current.summaries = [];
-        await store.put(current);
-        $('#nc_paste').val('');
-        await refresh();
+    $doc.on('input', '#nc_bible, #nc_style, #nc_outline, #nc_direction', function () {
+        if (!current) return;
+        current[this.id === 'nc_direction' ? 'draft' : this.id.slice(3)] = this.value;
+        markDirty();
     });
-
-    $doc.on('input', '#nc_bible', function () { saveField('bible', this.value); });
-    $doc.on('input', '#nc_style', function () { saveField('style', this.value); });
-    $doc.on('input', '#nc_outline', function () { saveField('outline', this.value); });
 
     $doc.on('input', '.nc_sum_edit', function () {
-        const i = Number($(this).data('index'));
-        if (current?.summaries[i]) { current.summaries[i].text = this.value; store.put(current); }
+        const i = Number(this.dataset.index);
+        if (!current?.summaries[i]) return;
+        current.summaries[i].text = this.value;
+        markDirty();
     });
-    $doc.on('input', '.nc_cont_text', function () {
-        const i = Number($(this).data('index'));
+    $doc.on('input', '.nc_cont_text, .nc_cont_summary', function () {
+        const i = Number(this.dataset.index);
         const c = current?.continuations[i];
         if (!c) return;
-        c.text = this.value;
-        c.title = this.value.split('\n')[0].trim().slice(0, 40) || c.title;
-        store.put(current);
-    });
-    $doc.on('input', '.nc_cont_summary', function () {
-        const i = Number($(this).data('index'));
-        if (current?.continuations[i]) { current.continuations[i].summary = this.value; store.put(current); }
+        const row = $(this).closest('details');
+        if (this.classList.contains('nc_cont_text')) {
+            const length = countChars(this.value);
+            updateChapterCount(chapterChars + length - countChars(c.text));
+            c.text = this.value;
+            c.title = chapterTitle(c.text.split('\n', 1)[0]) || c.title;
+            c.stale = !!c.summary;
+            row.find('summary b').text(c.title);
+            row.find('summary small').first().text(length + ' 字');
+        } else {
+            c.summary = this.value;
+            c.stale = false;
+        }
+        row.find('.nc_summary_status').text(summaryStatus(c));
+        markDirty();
     });
 
     $doc.on('click', '#nc_do_summary', summarizeOriginal);
     $doc.on('click', '#nc_do_bible', buildBible);
     $doc.on('click', '#nc_do_style', analyzeStyle);
     $doc.on('click', '#nc_do_outline', generateOutline);
-    $doc.on('click', '#nc_clear_summary', async () => {
-        if (!current || busy) return;
-        if (!(await confirmPopup('清空所有分段摘要？'))) return;
+    $doc.on('click', '#nc_clear_summary', () => changeProject(async () => {
+        if (!current || !(await confirmPopup('清空所有分段摘要？'))) return;
         current.summaries = [];
-        await store.put(current);
         renderSummaries();
-    });
+        await saveNow();
+    }));
 
     $doc.on('click', '#nc_do_continue', () => continueChapter());
     $doc.on('click', '#nc_preview_prompt', () => {
@@ -848,39 +1153,46 @@ function bindEvents() {
 
     $doc.on('click', '.nc_regen', async function () {
         const i = Number($(this).data('index'));
-        if (busy) return;
+        if (busy || switching) return;
+        const project = current;
         if (!(await confirmPopup(`重写「${current.continuations[i].title}」？现有内容会被替换。`))) return;
-        continueChapter({ replaceIndex: i });
+        if (project === current) continueChapter({ replaceIndex: i });
     });
     $doc.on('click', '.nc_resum', function () {
-        const i = Number($(this).data('index'));
+        const i = Number(this.dataset.index);
         const c = current?.continuations[i];
         if (!c) return;
         runTask('重做摘要', async () => {
-            setProgress(`为「${c.title}」写摘要…`);
-            c.summary = await callModel(PROMPTS.continuationSummary(current.title, c.text, Math.round(settings().summaryLength / 2)), {
-                responseLength: settings().utilityResponseTokens,
-            });
-            await store.put(current);
+            c.summary = await summarizeChapter(c);
+            c.stale = false;
+            updateSummaryUI(i);
+            await saveNow();
         });
     });
-    $doc.on('click', '.nc_del_ch', async function () {
-        const i = Number($(this).data('index'));
-        if (busy) return;
-        if (!(await confirmPopup(`删除「${current.continuations[i].title}」？`))) return;
-        current.continuations.splice(i, 1);
-        await store.put(current);
-        renderContinuations();
-        renderSource();
+    $doc.on('click', '.nc_del_ch', function () {
+        const i = Number(this.dataset.index);
+        changeProject(async () => {
+            if (!(await confirmPopup(`删除「${current.continuations[i].title}」？`))) return;
+            current.continuations.splice(i, 1);
+            renderContinuations();
+            renderStats();
+            await saveNow();
+        });
     });
 
     // 设置面板
     $doc.on('click', '#nc_open_from_settings', openPanel);
-    $doc.on('input change', '[data-nc-setting]', function () {
-        const key = $(this).data('nc-setting');
-        settings()[key] = this.type === 'number' ? Number(this.value) || DEFAULT_SETTINGS[key] : this.value;
+    $doc.on('input change', '[data-nc-setting]', function (e) {
+        const key = this.dataset.ncSetting;
+        const value = this.type === 'number' ? this.valueAsNumber : this.value;
+        if (this.type === 'number' && (!Number.isSafeInteger(value) || value < Number(this.min))) {
+            if (e.type === 'change') this.value = settings()[key];
+            return;
+        }
+        settings()[key] = value;
         saveSettings();
     });
+
     $doc.on('click', '#nc_reset_prompt', () => {
         settings().systemPrompt = DEFAULT_SETTINGS.systemPrompt;
         $('[data-nc-setting="systemPrompt"]').val(DEFAULT_SETTINGS.systemPrompt);
@@ -913,7 +1225,5 @@ jQuery(async () => {
     // 魔杖菜单有时比扩展晚渲染
     setTimeout(addWandButton, 2000);
 
-    const last = settings().lastProjectId;
-    if (last) current = (await store.get(last)) || null;
     console.log(`[${MODULE}] loaded`);
 });

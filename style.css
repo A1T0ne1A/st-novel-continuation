@@ -1,6 +1,11 @@
 #nc_overlay {
     position: fixed;
-    inset: 0;
+    top: var(--nc-top, 0px);
+    left: 0;
+    width: 100%;
+    height: 100vh;
+    height: var(--nc-height, 100dvh);
+    overscroll-behavior: none;
     z-index: 9999;
     background: rgba(0, 0, 0, 0.55);
     display: flex;
@@ -10,7 +15,9 @@
 
 #nc_panel {
     width: min(1100px, 96vw);
-    height: min(92vh, 100dvh);
+    height: min(92vh, 100%);
+    position: relative;
+    box-sizing: border-box;
     display: flex;
     flex-direction: column;
     background: var(--SmartThemeBlurTintColor, #1e1e1e);
@@ -23,7 +30,7 @@
 
 #nc_panel .nc_header {
     display: flex;
-    flex-wrap: wrap;
+    flex: none;
     align-items: center;
     gap: 6px;
     padding: 8px 10px;
@@ -36,14 +43,62 @@
 }
 
 #nc_panel #nc_project {
-    width: auto;
-    min-width: 160px;
-    max-width: 280px;
+    flex: 1;
+    min-width: 0;
+    width: 0;
+    text-overflow: ellipsis;
     margin: 0;
 }
 
-#nc_panel .nc_spacer {
-    flex: 1;
+#nc_actions:not([hidden]) {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    position: absolute;
+    z-index: 2;
+    top: var(--nc-header-height, 60px);
+    right: max(8px, env(safe-area-inset-right));
+    width: min(310px, calc(100% - 16px));
+    max-height: calc(100% - var(--nc-header-height, 60px) - 8px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    box-sizing: border-box;
+    padding: 8px;
+    gap: 8px;
+    background: var(--SmartThemeBlurTintColor, #202126);
+    backdrop-filter: blur(28px);
+    border: 1px solid var(--SmartThemeBorderColor, #555);
+    border-radius: 10px;
+    box-shadow: 0 8px 24px #0005;
+}
+
+#nc_panel #nc_actions .menu_button {
+    width: 100%;
+    box-sizing: border-box;
+    justify-content: center;
+    min-height: 44px;
+}
+
+#nc_panel #nc_delete {
+    grid-column: 1 / -1;
+    border-color: #ce6262;
+}
+
+#nc_save_status {
+    margin-left: auto;
+    align-self: center;
+    padding-right: 8px;
+    font-size: 12px;
+}
+
+#nc_panel .text_pole, .nc_settings .text_pole, .nc_settings .nc_grid label {
+    box-sizing: border-box;
+    max-width: 100%;
+    min-width: 0;
+}
+
+#nc_panel .nc_body, #nc_progress, #nc_panel summary {
+    overflow-wrap: anywhere;
+    min-width: 0;
 }
 
 #nc_panel .menu_button {
@@ -51,6 +106,15 @@
     margin: 0;
     padding: 4px 10px;
     white-space: nowrap;
+    color: inherit;
+    font-family: inherit;
+}
+
+#nc_panel .nc_summary_status:not(:empty) {
+    display: inline-block;
+    margin-left: 4px;
+    font-weight: normal;
+    text-decoration: underline dotted;
 }
 
 #nc_panel .menu_button.disabled {
@@ -79,6 +143,8 @@
 
 #nc_busy #nc_progress {
     flex: 1;
+    max-height: 3em;
+    overflow-y: auto;
 }
 
 #nc_panel .nc_tabs {
@@ -100,6 +166,8 @@
 
 #nc_panel .nc_body {
     flex: 1;
+    min-height: 0;
+    overscroll-behavior: contain;
     overflow-y: auto;
     padding: 10px 14px 20px;
 }
@@ -116,6 +184,7 @@
 }
 
 #nc_panel textarea {
+    width: 100%;
     resize: vertical;
     font-family: inherit;
     line-height: 1.6;
@@ -201,7 +270,7 @@
 
 .nc_settings .nc_grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 200px), 1fr));
     gap: 6px 12px;
     margin: 8px 0;
 }
@@ -212,14 +281,60 @@
     font-size: 0.9em;
 }
 
-@media (max-width: 700px) {
+@media (max-width: 700px), (max-height: 500px) {
     #nc_panel {
-        width: 100vw;
-        height: 100dvh;
+        width: 100%;
+        height: 100%;
         border-radius: 0;
+        border: none;
+        padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
     }
 
     #nc_panel .nc_logo {
         display: none;
+    }
+
+    #nc_panel .nc_header, #nc_busy {
+        padding: 4px 8px;
+    }
+    #nc_panel .nc_body {
+        padding: 10px 10px 24px;
+    }
+    #nc_panel .menu_button, #nc_panel .nc_tab, #nc_panel #nc_project,
+    #nc_panel summary, #nc_direction {
+        min-height: 44px;
+        box-sizing: border-box;
+        touch-action: manipulation;
+    }
+    #nc_panel .menu_button, #nc_panel .nc_tab {
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        gap: 5px;
+        min-width: 44px;
+        padding: 5px 8px;
+    }
+    #nc_panel .nc_tab, #nc_panel .nc_row .menu_button {
+        flex: 1 0 auto;
+    }
+    #nc_panel .nc_tab {
+        font-size: 14px;
+        padding: 4px;
+    }
+    #nc_panel summary {
+        padding: 10px 2px;
+    }
+    #nc_panel .text_pole, .nc_settings .text_pole {
+        font-size: 16px;
+    }
+    #nc_panel textarea {
+        max-height: 55dvh;
+        line-height: 1.7;
+    }
+    #nc_panel .nc_list {
+        max-height: 45dvh;
+    }
+    #nc_panel .nc_item small {
+        white-space: nowrap;
     }
 }

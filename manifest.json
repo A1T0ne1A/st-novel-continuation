@@ -1,11 +1,9 @@
 {
     "display_name": "太监小说续写",
     "loading_order": 100,
-    "requires": [],
-    "optional": [],
     "js": "index.js",
     "css": "style.css",
     "author": "A1T0ne1A",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "homePage": "https://github.com/A1T0ne1A/st-novel-continuation"
 }
