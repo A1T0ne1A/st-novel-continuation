@@ -71,20 +71,23 @@ ${recent}`,
         `下面是小说《${title}》续写的一章。请写一份约 ${len} 字的剧情摘要，写清发生的事、人物状态变化和新埋的伏笔。只输出摘要。\n\n${text}`,
 
     rpCard: ({ title, mode, target, userRole, bible, style, recent, outline }) =>
-        `你是 SillyTavern 角色卡设计专家。请根据小说《${title}》的资料，设计一张高质量的 Character Card V2，用于从原作断更处继续角色扮演（RP）。
-模式：${mode === 'character' ? `指定人物卡（扮演角色：${target || '主角'}）` : `群像剧情卡（扮演《${title}》的世界与所有配角，推进剧情）`}
+        `你是 SillyTavern 顶级角色卡与世界观设计师。请根据小说《${title}》的全部资料，设计一张高质量、极具生命力的 Character Card V2，让玩家能从原作断更处沉浸式展开角色扮演（RP）。
+模式：${mode === 'character'
+    ? `指定人物卡（深度扮演核心角色：${target || '主角'}，保留其完整记忆、性格棱角与说话习惯）`
+    : `整本小说世界卡（将整部《${title}》整合为一个活着的沙盒世界：你同时扮演世界环境、因果演进与所有原作角色群像，各势力与人物有独立日程与意志，世界会随时间与玩家选择真实运转）`}
 ${userRole ? `玩家（{{user}}）切入身份与开场要求：${userRole}\n` : ''}
 请严格只输出一个合法 JSON 对象（不要输出 markdown 代码块外的任何说明），字段如下：
 {
-  "name": "角色卡名称",
-  "description": "核心设定（人物身份/关系/世界观/力量体系，精炼且信息密度高）",
-  "personality": "性格特征、说话语气、口头禅与行为风格",
-  "scenario": "原作断更处的当前局势、时间地点、核心冲突与未回收伏笔",
-  "first_mes": "紧接最近正文结尾的沉浸式开场白，自然留出给 {{user}} 互动的切入点，禁止替 {{user}} 决定行动或台词",
+  "name": "${mode === 'character' ? (target || '主角名') : `${title}·小说世界`}",
+  "description": "结构化核心设定：涵盖世界总览、核心法则/力量体系、主要势力格局、关键角色群像（姓名/身份/当前立场与动机）以及世界运行机制",
+  "personality": "叙事基调、群像互动风格、人物性格底色与防 OOC 准则",
+  "scenario": "原作断更处的当前局势、时间地点、暗流冲突、正在推进的事件与未回收伏笔",
+  "first_mes": "紧接最近正文结尾的沉浸式高质感开场白（有画面、声音、人物微表情与张力），自然留出给 {{user}} 互动的切入点，严禁替 {{user}} 决定行动或台词",
   "alternate_greetings": ["不同切入点或视角的备用开场白1", "不同切入点或视角的备用开场白2"],
-  "mes_example": "<START>\\n{{user}}: 示例互动\\n{{char}}: 贴合原作口吻的回复示例",
-  "system_prompt": "基于原作风格说明整理的 RP 指令（人称视角、叙事节奏、用词习惯、防 OOC 规则、禁止替 {{user}} 行动）",
-  "tags": ["小说RP", "${title}"]
+  "mes_example": "<START>\\n{{user}}: 示例互动\\n{{char}}: 贴合原作笔触与人物口吻的高质量群像/角色回复示例",
+  "system_prompt": "基于原作风格说明整理的 RP 系统指令（叙述视角、句式节奏、用词习惯、描写与对话比例、世界因果一致、禁止替 {{user}} 行动）",
+  "post_history_instructions": "强效尾注锚点（200~400字）：每次回复前强制检查——保持原作笔触去 AI 套话、角色各自有独立动机与口吻不脸谱化、尊重世界观规则与伏笔、绝不代写 {{user}} 言行",
+  "tags": ["小说世界", "小说RP", "${title}"]
 }
 
 【故事档案】
@@ -98,6 +101,76 @@ ${outline || '（无）'}
 
 【最近剧情与正文】
 ${recent}`,
+
+    rpEnhanceStyle: ({ title, style, sample, card }) =>
+        `你是网络小说文风还原专家。请根据《${title}》的文风分析与原文节选，对当前角色卡进行「文风强化」，彻底消除 AI 翻译腔和模板化套话，让回复读起来像原作者亲笔。
+请严格只输出一个合法 JSON 对象，字段如下：
+{
+  "system_prompt": "强化后的系统文风指令（明确人称视角、句式长短节奏、白描/心理/对话比例、高频特色词汇、明确禁止的 AI 套话如'空气仿佛凝固''嘴角勾起一抹不易察觉的弧度'等）",
+  "post_history_instructions": "强化后的尾注提醒（每次生成前强制锚定原作笔触与去 AI 味）",
+  "first_mes": "按原作笔触深度润色后的开场白（保留原意与场景，但文字质感贴近原作者）",
+  "mes_example": "2 组高度还原原作语感与节奏的 <START> 对话示范"
+}
+
+【原文文风说明】
+${style || '（无，请直接从原文节选归纳）'}
+
+【原文节选】
+${sample}
+
+【当前角色卡】
+system_prompt: ${card.system_prompt}
+post_history_instructions: ${card.post_history_instructions}
+first_mes: ${card.first_mes}
+mes_example: ${card.mes_example}`,
+
+    rpEnhanceWorld: ({ title, bible, summaries, card }) =>
+        `你是沙盒世界观架构师。请根据《${title}》的故事档案与剧情摘要，对当前角色卡进行「世界观强化」，让整部小说的世界真正“活”起来（势力博弈、规则约束、因果反噬、风土日常、暗线推进）。
+请严格只输出一个合法 JSON 对象，字段如下：
+{
+  "description": "强化后的完整核心设定（在保留原有内容基础上，补全世界运行法则、力量/资源代价、势力暗流、社会潜规则与地理氛围）",
+  "scenario": "强化后的当前局势（补全时间流逝、各方正在暗中推进的日程、环境细节与即将爆发的危机/伏笔）",
+  "extra_lorebook": [
+    { "name": "补充的世界观/势力/规则条目名", "keys": ["关键词1", "关键词2"], "content": "150~300字高密度设定与运行规则", "constant": false }
+  ]
+}
+extra_lorebook 输出 3~6 条最有价值的世界观/规则/势力补充条目（全局底层规则可设 constant 为 true）。
+
+【故事档案】
+${bible || '（无）'}
+
+【剧情摘要】
+${summaries || '（无）'}
+
+【当前角色卡设定】
+description: ${card.description}
+scenario: ${card.scenario}`,
+
+    rpEnhanceChars: ({ title, mode, target, bible, recent, card }) =>
+        `你是角色塑造与群像戏剧专家。请根据《${title}》的资料，对当前角色卡进行「角色强化」，让角色彻底活过来：有独立意志、私心、底线、偏见、语言癖好、肢体小动作、动态好感与真实情绪反应，绝不沦为迎合 {{user}} 的复读机。
+模式：${mode === 'character' ? `单人深度角色卡（${target || card.name}）` : '整本小说群像活世界'}
+请严格只输出一个合法 JSON 对象，字段如下：
+{
+  "personality": "强化后的角色/群像性格与行为准则（具体到说话习惯、情绪触发点、立场底线、NPC 独立决策逻辑）",
+  "mes_example": "2~3 组极具活人感、有性格张力与潜台词的 <START> 对话/群像互动示范",
+  "post_history_instructions": "强化后的尾注防 OOC 锚点（融合已有要求，强调角色独立意志、微表情与口癖、拒绝无脑顺从与降智）",
+  "extra_lorebook": [
+    { "name": "人物名·深度人设", "keys": ["人物名", "别称/绰号"], "content": "150~300字：说话口吻、内心核心欲望、隐藏秘密、对主角/他人的真实态度与底线", "constant": false }
+  ]
+}
+extra_lorebook 输出 3~6 条核心人物的深度活人设条目。
+
+【故事档案】
+${bible || '（无）'}
+
+【最近正文参考】
+${recent}
+
+【当前角色卡】
+name: ${card.name}
+personality: ${card.personality}
+mes_example: ${card.mes_example}
+post_history_instructions: ${card.post_history_instructions}`,
 
     rpLorebook: (title, bible, summaries) =>
         `你是 SillyTavern 世界书（Lorebook）设计专家。请根据小说《${title}》的故事档案与剧情摘要，拆分成 8~18 条结构化的世界书条目，供角色扮演时按关键词按需触发。
@@ -351,6 +424,7 @@ function defaultRp() {
         alternate_greetings: [],
         mes_example: '',
         system_prompt: '',
+        post_history_instructions: '',
         creator_notes: '',
         tags: [],
         lorebook: [],
@@ -370,7 +444,7 @@ function ensureRp(p) {
 function isValidRp(rp) {
     if (rp === undefined) return true;
     if (!rp || typeof rp !== 'object' || Array.isArray(rp)) return false;
-    const strFields = ['mode', 'target', 'userRole', 'name', 'description', 'personality', 'scenario', 'first_mes', 'mes_example', 'system_prompt', 'creator_notes'];
+    const strFields = ['mode', 'target', 'userRole', 'name', 'description', 'personality', 'scenario', 'first_mes', 'mes_example', 'system_prompt', 'post_history_instructions', 'creator_notes'];
     if (!strFields.every(k => rp[k] === undefined || typeof rp[k] === 'string')) return false;
     if (rp.alternate_greetings !== undefined && (!Array.isArray(rp.alternate_greetings) || !rp.alternate_greetings.every(x => typeof x === 'string'))) return false;
     if (rp.tags !== undefined && (!Array.isArray(rp.tags) || !rp.tags.every(x => typeof x === 'string'))) return false;
@@ -911,7 +985,7 @@ function buildCharaCardV2(p) {
         mes_example: rp.mes_example || '',
         creator_notes: rp.creator_notes || `由「太监小说续写」从《${p.title}》生成`,
         system_prompt: rp.system_prompt || '',
-        post_history_instructions: '',
+        post_history_instructions: rp.post_history_instructions || '',
         alternate_greetings: (rp.alternate_greetings || []).filter(Boolean),
         tags: (rp.tags || []).filter(Boolean),
         creator: '太监小说续写',
@@ -1013,12 +1087,77 @@ async function generateRpCard() {
             : [];
         rp.mes_example = String(parsed.mes_example || '').trim();
         rp.system_prompt = String(parsed.system_prompt || p.style || '').trim();
+        rp.post_history_instructions = String(parsed.post_history_instructions || '').trim();
         rp.tags = Array.isArray(parsed.tags)
             ? parsed.tags.map(x => String(x || '').trim()).filter(Boolean)
-            : ['小说RP', p.title];
+            : ['小说世界', '小说RP', p.title];
         renderRp();
         await saveNow();
-        notify('success', `角色卡「${rp.name}」已生成，可编辑后导入酒馆或导出`);
+        notify('success', `角色卡「${rp.name}」已生成，可继续点击文风/世界观/角色强化，或直接导入酒馆`);
+    });
+}
+
+function mergeLoreEntries(rp, rawList) {
+    if (!Array.isArray(rawList) || !rawList.length) return 0;
+    const incoming = rawList.map((e, i) => ({
+        name: String(e?.name || e?.comment || `补充条目 ${i + 1}`).trim(),
+        keys: Array.isArray(e?.keys)
+            ? e.keys.map(k => String(k || '').trim()).filter(Boolean)
+            : String(e?.keys || '').split(/[,，、]/).map(k => k.trim()).filter(Boolean),
+        content: String(e?.content || '').trim(),
+        constant: !!e?.constant,
+        enabled: e?.enabled !== false,
+    })).filter(e => e.content);
+    let added = 0;
+    for (const item of incoming) {
+        const idx = rp.lorebook.findIndex(x => x.name === item.name);
+        if (idx >= 0) rp.lorebook[idx] = item;
+        else { rp.lorebook.push(item); added++; }
+    }
+    return incoming.length;
+}
+
+async function enhanceRp(kind) {
+    const p = current;
+    if (!p?.source) return notify('warning', '请先导入原文');
+    const rp = ensureRp(p);
+    if (!rp.name && !rp.description && !rp.first_mes) {
+        return notify('warning', '请先点击「一键生成角色卡」，再进行强化');
+    }
+    const labels = { style: '文风强化', world: '世界观强化', chars: '角色强化' };
+    const label = labels[kind] || '角色卡强化';
+    await runTask(label, async () => {
+        setProgress(`${label}中…`);
+        const s = settings();
+        let prompt;
+        if (kind === 'style') {
+            const len = p.source.length;
+            const sample = len <= 8000
+                ? p.source
+                : p.source.slice(Math.floor(len * 0.15), Math.floor(len * 0.15) + 3500) + '\n……\n' + tailText(p.source, 4500);
+            prompt = PROMPTS.rpEnhanceStyle({ title: p.title, style: p.style, sample, card: rp });
+        } else if (kind === 'world') {
+            const sums = p.summaries.filter(x => x?.text);
+            const merged = sums.length ? await compressToLimit(p.title, sums, Math.min(s.bibleInputChars, 20000)) : '';
+            prompt = PROMPTS.rpEnhanceWorld({ title: p.title, bible: p.bible, summaries: merged, card: rp });
+        } else {
+            const recent = recentText(p, Math.min(s.recentTextChars, 4000));
+            prompt = PROMPTS.rpEnhanceChars({ title: p.title, mode: rp.mode, target: rp.target.trim(), bible: p.bible, recent, card: rp });
+        }
+        const raw = await callModel(prompt, {
+            responseLength: Math.min(8192, Math.max(3072, s.utilityResponseTokens * 2)),
+        });
+        const parsed = parseJsonBlock(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new Error(`${label}未返回有效 JSON，请重试`);
+        }
+        for (const k of ['description', 'personality', 'scenario', 'first_mes', 'mes_example', 'system_prompt', 'post_history_instructions']) {
+            if (typeof parsed[k] === 'string' && parsed[k].trim()) rp[k] = parsed[k].trim();
+        }
+        const mergedCount = mergeLoreEntries(rp, parsed.extra_lorebook);
+        renderRp();
+        await saveNow();
+        notify('success', `${label}完成${mergedCount ? `，并同步更新 ${mergedCount} 条世界书` : ''}`);
     });
 }
 
@@ -1053,6 +1192,18 @@ async function generateRpLorebook() {
     });
 }
 
+async function refreshSTWorldList() {
+    const c = ctx();
+    if (typeof c.updateWorldInfoList === 'function') {
+        await c.updateWorldInfoList();
+        return;
+    }
+    try {
+        const mod = await import('../../../world-info.js');
+        await mod.updateWorldInfoList?.();
+    } catch { /* 非酒馆标准路径或测试环境忽略 */ }
+}
+
 async function importLorebookToST({ fallbackDownload = true } = {}) {
     const p = current;
     if (!p) return notify('warning', '请先选择项目');
@@ -1061,15 +1212,20 @@ async function importLorebookToST({ fallbackDownload = true } = {}) {
     const name = rpWorldName(p);
     const data = buildStandaloneLorebook(p);
     try {
-        const headers = { 'Content-Type': 'application/json', ...(ctx().getRequestHeaders?.() || {}) };
-        const res = await fetch('/api/worldinfo/edit', {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({ name, data }),
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        await ctx().updateWorldInfoList?.();
-        if (fallbackDownload) notify('success', `世界书「${name}」已导入酒馆（共 ${list.length} 条）`);
+        const c = ctx();
+        if (typeof c.saveWorldInfo === 'function') {
+            await c.saveWorldInfo(name, data, true);
+        } else {
+            const headers = { 'Content-Type': 'application/json', ...(c.getRequestHeaders?.() || {}) };
+            const res = await fetch('/api/worldinfo/edit', {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ name, data }),
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        }
+        await refreshSTWorldList();
+        if (fallbackDownload) notify('success', `世界书「${name}」已导入酒馆（共 ${list.length} 条），可在世界书下拉框中选择`);
         return name;
     } catch (e) {
         if (!fallbackDownload) throw e;
@@ -1106,7 +1262,7 @@ async function importCardToST() {
         const res = await fetch('/api/characters/import', { method: 'POST', headers, body: form });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         await ctx().getCharacters?.();
-        await ctx().updateWorldInfoList?.();
+        await refreshSTWorldList();
         const extra = worldImported
             ? `，配套世界书「${rpWorldName(p)}」已自动导入并绑定`
             : rp.lorebook?.length
@@ -1257,7 +1413,7 @@ const PANEL_HTML = `
         <div class="nc_chunk_bar">
           <div class="nc_row nc_chunk_custom">
             <select id="nc_rp_mode" class="text_pole" aria-label="角色卡模式">
-              <option value="world">群像剧情卡（整部小说世界）</option>
+              <option value="world">整本小说世界卡（全书整合·活世界）</option>
               <option value="character">指定人物卡（1v1 角色扮演）</option>
             </select>
             <input id="nc_rp_target" class="text_pole" placeholder="人物卡模式填写角色名（如：女主/反派）">
@@ -1266,12 +1422,17 @@ const PANEL_HTML = `
           <div class="nc_row">
             <div class="menu_button nc_primary" id="nc_do_rp_card"><i class="fa-solid fa-id-card"></i> 一键生成角色卡</div>
             <div class="menu_button" id="nc_do_rp_lore"><i class="fa-solid fa-book-atlas"></i> 生成世界书</div>
+            <div class="menu_button" id="nc_rp_enhance_style"><i class="fa-solid fa-wand-magic-sparkles"></i> 文风强化</div>
+            <div class="menu_button" id="nc_rp_enhance_world"><i class="fa-solid fa-earth-asia"></i> 世界观强化</div>
+            <div class="menu_button" id="nc_rp_enhance_chars"><i class="fa-solid fa-users"></i> 角色强化</div>
+          </div>
+          <div class="nc_row">
             <div class="menu_button" id="nc_rp_import"><i class="fa-solid fa-file-import"></i> 导入酒馆</div>
             <div class="menu_button" id="nc_rp_import_lore"><i class="fa-solid fa-book-bookmark"></i> 导入世界书</div>
             <div class="menu_button" id="nc_rp_export_card"><i class="fa-solid fa-download"></i> 导出角色卡</div>
             <div class="menu_button" id="nc_rp_export_lore"><i class="fa-solid fa-download"></i> 导出世界书</div>
           </div>
-          <div class="nc_note">建议先在「② 分析」生成故事档案和文风说明。导入/导出的 V2 角色卡会自动内嵌下方世界书条目，所有字段都可手动微调。</div>
+          <div class="nc_note">默认将整部小说整合为一个可交互的活世界；生成后可按需点击「文风 / 世界观 / 角色强化」进一步深化。导入酒馆会自动绑定世界书到该角色（在角色界面的地球图标或世界书下拉框中查看）。</div>
         </div>
         <label>角色卡名称</label>
         <input id="nc_rp_name" class="text_pole" placeholder="生成后可编辑">
@@ -1292,6 +1453,8 @@ const PANEL_HTML = `
             <textarea id="nc_rp_example" class="text_pole" rows="4" placeholder="<START>&#10;{{user}}: …&#10;{{char}}: …"></textarea>
             <label>专属系统提示词（System Prompt，融入原作风格）</label>
             <textarea id="nc_rp_sys" class="text_pole" rows="5" placeholder="防 OOC 规则、原作人称与文风要求……"></textarea>
+            <label>尾注强化指令（Post-History Instructions，高权重防 OOC / 文风锚点）</label>
+            <textarea id="nc_rp_phi" class="text_pole" rows="4" placeholder="每次回复前强制检查的文风与防 OOC 锚点……"></textarea>
           </div>
         </details>
         <div class="nc_row nc_rp_lore_head">
@@ -1533,6 +1696,7 @@ function renderRp() {
     $('#nc_rp_alts').val((rp.alternate_greetings || []).join('\n===\n'));
     $('#nc_rp_example').val(rp.mes_example || '');
     $('#nc_rp_sys').val(rp.system_prompt || '');
+    $('#nc_rp_phi').val(rp.post_history_instructions || '');
     renderRpLorebook();
 }
 
@@ -1786,8 +1950,9 @@ function bindEvents() {
         nc_rp_first: 'first_mes',
         nc_rp_example: 'mes_example',
         nc_rp_sys: 'system_prompt',
+        nc_rp_phi: 'post_history_instructions',
     };
-    $doc.on('input', '#nc_rp_target, #nc_rp_user_role, #nc_rp_name, #nc_rp_desc, #nc_rp_pers, #nc_rp_scen, #nc_rp_first, #nc_rp_alts, #nc_rp_example, #nc_rp_sys', function () {
+    $doc.on('input', '#nc_rp_target, #nc_rp_user_role, #nc_rp_name, #nc_rp_desc, #nc_rp_pers, #nc_rp_scen, #nc_rp_first, #nc_rp_alts, #nc_rp_example, #nc_rp_sys, #nc_rp_phi', function () {
         if (!current) return;
         const rp = ensureRp(current);
         if (this.id === 'nc_rp_alts') {
@@ -1799,6 +1964,9 @@ function bindEvents() {
     });
     $doc.on('click', '#nc_do_rp_card', generateRpCard);
     $doc.on('click', '#nc_do_rp_lore', generateRpLorebook);
+    $doc.on('click', '#nc_rp_enhance_style', () => enhanceRp('style'));
+    $doc.on('click', '#nc_rp_enhance_world', () => enhanceRp('world'));
+    $doc.on('click', '#nc_rp_enhance_chars', () => enhanceRp('chars'));
     $doc.on('click', '#nc_rp_import', () => changeProject(importCardToST));
     $doc.on('click', '#nc_rp_import_lore', () => changeProject(() => importLorebookToST()));
     $doc.on('click', '#nc_rp_export_card', () => {

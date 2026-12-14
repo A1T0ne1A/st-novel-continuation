@@ -300,8 +300,36 @@ async function check(browser) {
                     alternate_greetings: ['备用开场一', '备用开场二'],
                     mes_example: '<START>\n{{user}}: 你好\n{{char}}: 来者何人？',
                     system_prompt: '保持冷峻文风，不替用户行动',
-                    tags: ['小说RP', '长篇'],
+                    post_history_instructions: '尾注锚点：贴合原作',
+                    tags: ['小说世界', '小说RP', '长篇'],
                 }) + '\n```';
+            }
+            if (prompt.includes('文风强化')) {
+                return JSON.stringify({
+                    system_prompt: '强化后的原作冷峻文风，禁用翻译腔',
+                    post_history_instructions: '强化尾注：去AI味',
+                    first_mes: '寒雨斜打码头，油灯在风里一明一灭，你推开了酒馆的木门。',
+                    mes_example: '<START>\n{{user}}: 来杯酒。\n{{char}}: 老板头也不抬，把粗陶碗推了过来。',
+                });
+            }
+            if (prompt.includes('世界观强化')) {
+                return JSON.stringify({
+                    description: '强化后的全书活世界设定与势力博弈',
+                    scenario: '强化后的港口暗流与各方日程',
+                    extra_lorebook: [
+                        { name: '港口暗线', keys: ['港口', '走私'], content: '港口地下势力正在暗中调货', constant: false },
+                    ],
+                });
+            }
+            if (prompt.includes('角色强化')) {
+                return JSON.stringify({
+                    personality: '强化后的活人设与独立意志',
+                    mes_example: '<START>\n{{user}}: 合作吗？\n{{char}}: 她嗤笑一声：“凭你？”',
+                    post_history_instructions: '强化尾注：去AI味+独立意志防OOC',
+                    extra_lorebook: [
+                        { name: '主角·深度人设', keys: ['主角', '阿明'], content: '嘴硬心软，绝不轻易欠人情', constant: false },
+                    ],
+                });
             }
             if (prompt.includes('世界书')) {
                 return JSON.stringify([
@@ -320,22 +348,36 @@ async function check(browser) {
     await click('#nc_do_rp_lore');
     await idle();
     assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), 2);
-    await click('#nc_rp_lore_add');
+    await click('#nc_rp_enhance_style');
+    await idle();
+    assert.equal(await value('#nc_rp_first'), '寒雨斜打码头，油灯在风里一明一灭，你推开了酒馆的木门。');
+    assert.equal(await value('#nc_rp_sys'), '强化后的原作冷峻文风，禁用翻译腔');
+    await click('#nc_rp_enhance_world');
+    await idle();
+    assert.equal(await value('#nc_rp_desc'), '强化后的全书活世界设定与势力博弈');
     assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), 3);
-    await click('#nc_rp_lore_list .nc_lore_del >> nth=2');
-    assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), 2);
+    await click('#nc_rp_enhance_chars');
+    await idle();
+    assert.equal(await value('#nc_rp_pers'), '强化后的活人设与独立意志');
+    assert.equal(await value('#nc_rp_phi'), '强化尾注：去AI味+独立意志防OOC');
+    assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), 4);
+    await click('#nc_rp_lore_add');
+    assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), 5);
+    await click('#nc_rp_lore_list .nc_lore_del >> nth=4');
+    assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), 4);
     const cardDl = page.waitForEvent('download');
     await click('#nc_rp_export_card');
     const cardJson = JSON.parse(fs.readFileSync(await (await cardDl).path()).toString());
     assert.equal(cardJson.spec, 'chara_card_v2');
     assert.equal(cardJson.data.name, '长篇·剧情世界');
     assert.equal(cardJson.data.extensions.world, '长篇·剧情世界_世界书');
-    assert.equal(cardJson.data.character_book.entries.length, 2);
+    assert.equal(cardJson.data.post_history_instructions, '强化尾注：去AI味+独立意志防OOC');
+    assert.equal(cardJson.data.character_book.entries.length, 4);
     assert.equal(cardJson.data.character_book.entries[0].constant, true);
     const loreDl = page.waitForEvent('download');
     await click('#nc_rp_export_lore');
     const loreJson = JSON.parse(fs.readFileSync(await (await loreDl).path()).toString());
-    assert.equal(Object.keys(loreJson.entries).length, 2);
+    assert.equal(Object.keys(loreJson.entries).length, 4);
     assert.deepEqual(loreJson.entries['1'].key, ['主角', '阿明']);
     // Direct import into SillyTavern imports both lorebook (/api/worldinfo/edit) and character card (/api/characters/import)
     const worldPayloads = [];
@@ -350,7 +392,7 @@ async function check(browser) {
     assert.ok(await page.evaluate(() => window.refreshedWorlds >= 1));
     assert.equal(worldPayloads.length, 1);
     assert.equal(worldPayloads[0].name, '长篇·剧情世界_世界书');
-    assert.equal(Object.keys(worldPayloads[0].data.entries).length, 2);
+    assert.equal(Object.keys(worldPayloads[0].data.entries).length, 4);
     await click('#nc_rp_import_lore');
     await idle();
     assert.equal(worldPayloads.length, 2);
