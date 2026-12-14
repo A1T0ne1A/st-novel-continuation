@@ -146,6 +146,25 @@ ${summaries || '（无）'}`,
 【原文检索片段】
 ${snippets}`,
 
+    rpChapterGreeting: ({ title, mode, target, userRole, entryTitle, bible, style, recent }) =>
+        `你是 SillyTavern 沉浸式 RP 开场白专家。请为小说《${title}》的角色卡写一条【指定章节切入开场白】，作为角色卡的备用开场白（玩家在酒馆里左右滑动开场白即可从这一章开始玩）。
+模式：${mode === 'character' ? `指定人物卡（${target || '主角'}）` : '整本小说活世界群像卡'}
+切入节点：【${entryTitle || '断更处 / 最新结尾'}】——严禁剧透该节点之后的剧情！
+${userRole ? `玩家（{{user}}）切入身份与开场要求：${userRole}\n` : ''}
+要求：
+1. 第一行用简短标题标明节点，例如：【切入点：${entryTitle || '断更处'}】
+2. 紧接该章原文场景、氛围与人物状态展开 300~600 字高质感开场描写与对话，严格还原原作笔触，绝不替 {{user}} 决定行动或台词。
+3. 只输出开场白正文，不要写任何说明或 markdown 代码块。
+
+【故事档案】
+${bible || '（无）'}
+
+【文风说明】
+${style || '（无）'}
+
+【当前切入点前情与正文】
+${recent}`,
+
     rpCharStage: ({ title, mainName, aliases, stageLabel, snippets }) =>
         `你是网络小说角色精细化分析专家。下面是从小说《${title}》【${stageLabel}】中，通过脚本检索出的角色「${mainName}」（含别称：${aliases.join(' / ')}）出场前后原文片段。
 请严格依据这些原文片段，为「${mainName}」在【${stageLabel}】整理一份高细节密度、可直接放进 SillyTavern 世界书的立体人设条目（400~700字）。凡是原文出现过的具体细节务必保留，原文未提及的维度简要跳过、绝不瞎编：
@@ -645,13 +664,31 @@ function backupProject(p) {
 
 // ---------------------------------------------------------------- text segmentation
 
-const CHAPTER_RE = /^[ \t　]*(第[0-9零一二三四五六七八九十百千万两〇]+[章回节卷集部篇][^\n]{0,40}|序章[^\n]{0,30}|楔子[^\n]{0,30}|引子[^\n]{0,30}|尾声[^\n]{0,30}|番外[^\n]{0,30}|Chapter\s*\d+[^\n]{0,40})[ \t]*$/gmi;
+const CHAPTER_RE = /^[ \t　]*(第[0-9零一二三四五六七八九十百千万两〇]+[章回节卷集部篇][^\n]{0,50}|序章[^\n]{0,30}|楔子[^\n]{0,30}|引子[^\n]{0,30}|尾声[^\n]{0,30}|番外[^\n]{0,30}|Chapter\s*\d+[^\n]{0,50})[ \t]*$/gmi;
+const NUM_CHAPTER_RE = /^[ \t]*(\d{1,4}[-—–－.、:：]\s*\S[^\n]{0,60})[ \t]*$/gm;
+
+function isLikelyProseSentence(title) {
+    // 排除正文里恰好以“第一卷/第一章”开头的普通叙述句子（带逗号且以句号结尾）
+    return /[，,]/.test(title) && /[。]$/.test(title) && title.length > 16;
+}
 
 function splitChapters(text) {
-    const marks = [];
+    const stdMarks = [];
     let m;
     CHAPTER_RE.lastIndex = 0;
-    while ((m = CHAPTER_RE.exec(text))) marks.push({ index: m.index, title: m[1].trim() });
+    while ((m = CHAPTER_RE.exec(text))) {
+        const title = m[1].trim();
+        if (!isLikelyProseSentence(title)) stdMarks.push({ index: m.index, title });
+    }
+    const numMarks = [];
+    NUM_CHAPTER_RE.lastIndex = 0;
+    while ((m = NUM_CHAPTER_RE.exec(text))) {
+        const title = m[1].trim();
+        if (!isLikelyProseSentence(title)) numMarks.push({ index: m.index, title });
+    }
+    const marks = (numMarks.length >= 3 && (stdMarks.length < 3 || numMarks.length > stdMarks.length * 2))
+        ? numMarks
+        : stdMarks;
     if (!marks.length) return [{ title: '全文', start: 0, end: text.length }];
 
     const chapters = [];
@@ -1290,6 +1327,99 @@ function extractStyleCorpus(p) {
     return `以下为《${p.title}》原作真实段落示范。请严格模仿其句式节奏、用词质感、对话口吻与描写密度，绝不要照抄原剧情：\n\n${samples.join('\n\n')}`;
 }
 
+async function buildPlotSummaryLorebook() {
+    const p = current;
+    if (!p?.source) return notify('warning', '请先导入原文');
+    const chunks = getChunks(p);
+    const items = [];
+    for (let i = 0; i < chunks.length; i++) {
+        if (p.summaries[i]?.text) {
+            items.push({
+                title: p.summaries[i].title || chunks[i].title,
+                text: p.summaries[i].text.trim(),
+                start: chunks[i].start,
+                end: chunks[i].end,
+            });
+        }
+    }
+    if (!items.length) return notify('warning', '请先在「② 分析」完成分段摘要，再导入剧情走向');
+    const rp = ensureRp(p);
+    preserveCurrentVersion(rp);
+    // 先清理旧的剧情走向条目，避免重复堆叠
+    rp.lorebook = rp.lorebook.filter(e => e.stageChar !== '__plot__');
+    const MAX_ENTRY_CHARS = 4500;
+    const groups = [];
+    let cur = null;
+    for (const it of items) {
+        const block = `【${it.title}】\n${it.text}`;
+        if (cur && cur.text.length + block.length + 2 > MAX_ENTRY_CHARS) {
+            groups.push(cur);
+            cur = null;
+        }
+        if (!cur) {
+            cur = { firstTitle: it.title, lastTitle: it.title, start: it.start, end: it.end, text: block };
+        } else {
+            cur.lastTitle = it.title;
+            cur.end = it.end;
+            cur.text += '\n\n' + block;
+        }
+    }
+    if (cur) groups.push(cur);
+    const entries = groups.map((g, i) => {
+        const range = g.firstTitle === g.lastTitle ? g.firstTitle : `${g.firstTitle.split('~')[0].trim()} ~ ${g.lastTitle.split('~').pop().trim()}`;
+        const name = groups.length === 1
+            ? '剧情大致走向·全书脉络'
+            : `剧情大致走向·第${i + 1}阶段（${range.slice(0, 28)}）`;
+        return {
+            name,
+            keys: [p.title, '剧情', '主线', '走向', `第${i + 1}阶段`],
+            content: g.text,
+            constant: true,
+            enabled: true,
+            stageChar: '__plot__',
+            stageStart: g.start,
+            stageEnd: g.end,
+        };
+    });
+    mergeLoreEntries(rp, entries);
+    syncLorebookStages(p);
+    pushRpVersion(rp, `剧情走向(${entries.length}条)`);
+    renderRp();
+    await saveNow();
+    notify('success', `已将 ${items.length} 段摘要整理为 ${entries.length} 条常驻「剧情大致走向」世界书条目`);
+}
+
+async function addChapterGreetingToCard() {
+    const p = current;
+    if (!p?.source) return notify('warning', '请先导入原文');
+    const rp = ensureRp(p);
+    await runTask('生成章节开场白', async () => {
+        const { entryTitle, recent } = buildEntryContext(p, rp.entryChapter);
+        setProgress(`生成「${entryTitle || '断更处'}」开场白并嵌入角色卡…`);
+        preserveCurrentVersion(rp);
+        const s = settings();
+        const greeting = await callModel(PROMPTS.rpChapterGreeting({
+            title: p.title,
+            mode: rp.mode,
+            target: rp.target.trim(),
+            userRole: rp.userRole.trim(),
+            entryTitle,
+            bible: p.bible,
+            style: p.style,
+            recent,
+        }), { responseLength: Math.min(4096, Math.max(1536, s.utilityResponseTokens)) });
+        if (!rp.first_mes.trim()) {
+            rp.first_mes = greeting;
+        } else {
+            rp.alternate_greetings = [...(rp.alternate_greetings || []), greeting];
+        }
+        pushRpVersion(rp, `嵌入开场·${(entryTitle || '断更处').slice(0, 12)}`);
+        renderRp();
+        await saveNow();
+        notify('success', `已将「${entryTitle || '断更处'}」嵌入角色卡开场白（共 ${1 + rp.alternate_greetings.length} 个开场节点，导入酒馆后左右滑动即可切换）`);
+    });
+}
+
 async function buildStyleCorpusEntry() {
     const p = current;
     if (!p?.source) return notify('warning', '请先导入原文');
@@ -1723,9 +1853,19 @@ function syncLorebookStages(p) {
             byChar.get(e.stageChar).push(e);
         }
     }
-    for (const list of byChar.values()) {
-        if (list.length <= 1) continue;
+    for (const [key, list] of byChar.entries()) {
         list.sort((a, b) => a.stageStart - b.stageStart);
+        if (key === '__plot__') {
+            // 剧情走向条目：只启用截至当前切入点（含）之前的阶段，防剧透
+            let anyEnabled = false;
+            for (const e of list) {
+                e.enabled = e.stageStart <= entryPos;
+                if (e.enabled) anyEnabled = true;
+            }
+            if (!anyEnabled && list.length) list[0].enabled = true;
+            continue;
+        }
+        if (list.length <= 1) continue;
         let active = list[0];
         for (const e of list) {
             if (e.stageStart <= entryPos) active = e;
@@ -1739,7 +1879,10 @@ function syncLorebookStages(p) {
 function shortChapterLabel(title) {
     if (!title) return '';
     const m = title.match(/^(第[0-9零一二三四五六七八九十百千万两〇]+[章回节卷集部篇]|Chapter\s*\d+|序章|楔子|引子|尾声|番外)/i);
-    return m ? m[1] : title.slice(0, 10);
+    if (m) return m[1];
+    const num = title.match(/^(\d{1,4})[-—–－.、:：]/);
+    if (num) return `第${num[1]}章`;
+    return title.slice(0, 10);
 }
 
 async function enhanceRp(kind) {
@@ -2054,6 +2197,7 @@ const PANEL_HTML = `
             </select>
             <input type="number" id="nc_rp_chapter_num" class="text_pole" min="1" step="1" placeholder="章节序号" aria-label="切入章节序号" style="display:none">
             <select id="nc_rp_chapter_select" class="text_pole" aria-label="选择切入章节" style="display:none"></select>
+            <div class="menu_button" id="nc_rp_add_chapter_greet"><i class="fa-solid fa-bookmark"></i> 嵌入此章开场白</div>
           </div>
           <input id="nc_rp_user_role" class="text_pole" placeholder="你的切入身份/开场要求（可选，如：我作为主角本人接管身体）">
           <div class="nc_row">
@@ -2101,6 +2245,7 @@ const PANEL_HTML = `
         <div class="nc_chunk_bar">
           <div class="nc_row nc_chunk_custom">
             <span class="nc_chunk_label">真实度增强</span>
+            <div class="menu_button" id="nc_do_rp_plot_lore"><i class="fa-solid fa-timeline"></i> 导入剧情走向</div>
             <div class="menu_button" id="nc_do_rp_corpus"><i class="fa-solid fa-quote-left"></i> 注入原作语料示范</div>
             <div class="menu_button" id="nc_do_rp_extract_places"><i class="fa-solid fa-map-location-dot"></i> AI 提取地点与势力</div>
             <div class="menu_button" id="nc_do_rp_scan_places"><i class="fa-solid fa-landmark"></i> 批量生成地点风土</div>
@@ -2779,6 +2924,8 @@ function bindEvents() {
     $doc.on('click', '#nc_do_rp_extract_chars', extractRpCharacters);
     $doc.on('click', '#nc_do_rp_scan_batch', scanSelectedCharacters);
     $doc.on('click', '#nc_do_rp_scan', scanCharacterStages);
+    $doc.on('click', '#nc_rp_add_chapter_greet', addChapterGreetingToCard);
+    $doc.on('click', '#nc_do_rp_plot_lore', () => changeProject(buildPlotSummaryLorebook));
     $doc.on('click', '#nc_do_rp_corpus', () => changeProject(buildStyleCorpusEntry));
     $doc.on('click', '#nc_do_rp_extract_places', extractRpPlaces);
     $doc.on('click', '#nc_do_rp_scan_places', scanSelectedPlaces);

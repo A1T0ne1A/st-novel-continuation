@@ -348,6 +348,9 @@ async function check(browser) {
                 window.placePrompt = prompt;
                 return '【环境】油灯昏暗的石阶，酒香混杂潮气。\n【规矩】掌柜立下规矩不得拔刀。';
             }
+            if (prompt.includes('指定章节切入开场白')) {
+                return '【切入点：第10章】\n微风拂过长街，你恰好路过第10章的转折路口。';
+            }
             if (prompt.includes('角色精细化分析专家')) {
                 window.scanPrompts = (window.scanPrompts || []).concat(prompt);
                 const stage = prompt.includes('【前期】') ? '前期' : prompt.includes('【中期】') ? '中期' : '后期';
@@ -404,6 +407,10 @@ async function check(browser) {
     await click('#nc_do_rp_card');
     await idle();
     assert.ok(await page.evaluate(() => lastCardPrompt.includes('【指定章节：第10章】') && !lastCardPrompt.includes('第500章')));
+    // Embed chapter 10 as an alternate greeting inside the character card
+    await click('#nc_rp_add_chapter_greet');
+    await idle();
+    assert.ok((await get('b')).rp.alternate_greetings.some(g => g.includes('【切入点：第10章】')));
     // Restore v5 (enhanced) before character stage scan so we verify non-destructive lorebook merging
     await page.selectOption('#nc_rp_version', verValues[4]);
     // AI extract main characters & aliases + batch scan selected characters -> early / middle / late stage lorebook entries
@@ -430,7 +437,10 @@ async function check(browser) {
     assert.equal(stagesLate[0].enabled, false);
     assert.equal(stagesLate[1].enabled, false);
     assert.equal(stagesLate[2].enabled, true);
-    // Realism enhancers: style corpus (local, zero AI), place scanner, and behavioral constraint injection
+    // Realism enhancers: plot summary lorebook (local, zero AI), style corpus, place scanner, and behavioral constraint injection
+    await click('#nc_do_rp_plot_lore');
+    await idle();
+    assert.ok((await get('b')).rp.lorebook.some(e => e.stageChar === '__plot__' && e.constant === true));
     await click('#nc_do_rp_corpus');
     await idle();
     await click('#nc_do_rp_extract_places');
@@ -439,11 +449,12 @@ async function check(browser) {
     await click('#nc_do_rp_scan_places');
     await idle();
     assert.ok(await page.evaluate(() => window.placePrompt.includes('石阶') && window.placePrompt.includes('掌柜')));
-    assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), 9);
+    const loreCount = await page.locator('#nc_rp_lore_list .nc_lore_item').count();
+    assert.ok(loreCount >= 10);
     await click('#nc_rp_lore_add');
-    assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), 10);
-    await click('#nc_rp_lore_list .nc_lore_del >> nth=9');
-    assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), 9);
+    assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), loreCount + 1);
+    await click(`#nc_rp_lore_list .nc_lore_del >> nth=${loreCount}`);
+    assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), loreCount);
     const cardDl = page.waitForEvent('download');
     await click('#nc_rp_export_card');
     const cardJson = JSON.parse(fs.readFileSync(await (await cardDl).path()).toString());
@@ -454,12 +465,12 @@ async function check(browser) {
     assert.ok(cardJson.data.post_history_instructions.includes('【去AI套话】'));
     assert.ok(cardJson.data.post_history_instructions.includes('【拒绝无脑顺从】'));
     assert.ok(cardJson.data.post_history_instructions.includes('【硬性代价与因果】'));
-    assert.equal(cardJson.data.character_book.entries.length, 9);
+    assert.equal(cardJson.data.character_book.entries.length, loreCount);
     assert.equal(cardJson.data.character_book.entries[0].constant, true);
     const loreDl = page.waitForEvent('download');
     await click('#nc_rp_export_lore');
     const loreJson = JSON.parse(fs.readFileSync(await (await loreDl).path()).toString());
-    assert.equal(Object.keys(loreJson.entries).length, 9);
+    assert.equal(Object.keys(loreJson.entries).length, loreCount);
     assert.deepEqual(loreJson.entries['1'].key, ['主角', '阿明']);
     // Direct import into SillyTavern imports both lorebook (/api/worldinfo/edit) and character card (/api/characters/import)
     const worldPayloads = [];
@@ -474,7 +485,7 @@ async function check(browser) {
     assert.ok(await page.evaluate(() => window.refreshedWorlds >= 1));
     assert.equal(worldPayloads.length, 1);
     assert.equal(worldPayloads[0].name, '长篇·剧情世界_世界书');
-    assert.equal(Object.keys(worldPayloads[0].data.entries).length, 9);
+    assert.equal(Object.keys(worldPayloads[0].data.entries).length, loreCount);
     await click('#nc_rp_import_lore');
     await idle();
     assert.equal(worldPayloads.length, 2);
