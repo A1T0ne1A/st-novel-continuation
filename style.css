@@ -224,12 +224,24 @@
 #nc_panel #nc_chunk_value,
 #nc_panel #nc_rp_mode,
 #nc_panel #nc_rp_target,
+#nc_panel #nc_rp_entry_mode,
+#nc_panel #nc_rp_chapter_num,
+#nc_panel #nc_rp_chapter_select,
+#nc_panel #nc_rp_version,
+#nc_panel #nc_rp_scan_names,
+#nc_panel #nc_rp_scan_stages,
+#nc_panel #nc_rp_scan_radius,
 #nc_panel .nc_lore_name,
 #nc_panel .nc_lore_keys {
     width: auto;
     flex: 1 1 110px;
     min-width: 0;
     margin: 0;
+}
+
+#nc_panel #nc_rp_chapter_num,
+#nc_panel #nc_rp_scan_radius {
+    flex: 0 1 92px;
 }
 
 #nc_panel .nc_rp_extra,
@@ -363,7 +375,10 @@
     }
     #nc_panel .menu_button, #nc_panel .nc_tab, #nc_panel #nc_project,
     #nc_panel summary, #nc_direction, #nc_panel #nc_chunk_mode, #nc_panel #nc_chunk_value,
-    #nc_panel #nc_rp_mode, #nc_panel #nc_rp_target, #nc_panel #nc_rp_user_role, #nc_panel #nc_rp_name {
+    #nc_panel #nc_rp_mode, #nc_panel #nc_rp_target, #nc_panel #nc_rp_entry_mode,
+    #nc_panel #nc_rp_chapter_num, #nc_panel #nc_rp_chapter_select, #nc_panel #nc_rp_version,
+    #nc_panel #nc_rp_scan_names, #nc_panel #nc_rp_scan_stages, #nc_panel #nc_rp_scan_radius,
+    #nc_panel #nc_rp_user_role, #nc_panel #nc_rp_name {
         min-height: 44px;
         box-sizing: border-box;
         touch-action: manipulation;

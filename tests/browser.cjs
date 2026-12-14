@@ -27,7 +27,10 @@ async function check(browser) {
             bible: '故事档案', style: '文风', outline: '旧大纲',
             continuations: [], createdAt: 1, updatedAt: 2,
         };
-        const large = Array.from({ length: 500 }, (_, i) => '第' + (i + 1) + '章\n' + '文'.repeat(2000) + '\n').join('');
+        const large = Array.from({ length: 500 }, (_, i) => {
+            const cameo = i === 10 ? '林清雪身穿白衣轻笑。' : i === 250 ? '师姐皱眉拔剑。' : i === 480 ? '林清雪披着黑斗篷冷声道：“够了。”' : '';
+            return '第' + (i + 1) + '章\n' + cameo + '文'.repeat(2000) + '\n';
+        }).join('');
         await new Promise((resolve, reject) => {
             const req = indexedDB.open('st_novel_continuation', 1);
             req.onupgradeneeded = () => {
@@ -331,6 +334,11 @@ async function check(browser) {
                     ],
                 });
             }
+            if (prompt.includes('角色精细化分析专家')) {
+                window.scanPrompts = (window.scanPrompts || []).concat(prompt);
+                const stage = prompt.includes('【前期】') ? '前期' : prompt.includes('【中期】') ? '中期' : '后期';
+                return `【${stage}】外貌穿着与神态原话总结`;
+            }
             if (prompt.includes('世界书')) {
                 return JSON.stringify([
                     { name: '世界规则', keys: ['规则', '力量体系'], content: '核心规则说明', constant: true },
@@ -361,10 +369,42 @@ async function check(browser) {
     assert.equal(await value('#nc_rp_pers'), '强化后的活人设与独立意志');
     assert.equal(await value('#nc_rp_phi'), '强化尾注：去AI味+独立意志防OOC');
     assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), 4);
+    // Multi-version retention: verify all 5 versions exist and switching back to v1 restores v1 without data loss
+    const verValues = await page.locator('#nc_rp_version option').evaluateAll(els => els.map(e => e.value));
+    assert.equal(verValues.length, 5);
+    await page.selectOption('#nc_rp_version', verValues[0]);
+    assert.equal(await value('#nc_rp_first'), '雨夜码头灯火摇曳，你推开了酒馆的门。');
+    await page.selectOption('#nc_rp_version', verValues[4]);
+    assert.equal(await value('#nc_rp_first'), '寒雨斜打码头，油灯在风里一明一灭，你推开了酒馆的木门。');
+    // Chapter entry point: enter from chapter 10 without future spoilers
+    await page.selectOption('#nc_rp_entry_mode', 'chapter');
+    await page.fill('#nc_rp_chapter_num', '10');
+    await page.evaluate(() => {
+        window.lastCardPrompt = '';
+        const orig = host.generateRaw;
+        host.generateRaw = async arg => {
+            if (arg.prompt.includes('Character Card V2')) window.lastCardPrompt = arg.prompt;
+            return orig(arg);
+        };
+    });
+    await click('#nc_do_rp_card');
+    await idle();
+    assert.ok(await page.evaluate(() => lastCardPrompt.includes('【指定章节：第10章】') && !lastCardPrompt.includes('第500章')));
+    // Restore v5 (enhanced) before character stage scan so we verify non-destructive lorebook merging
+    await page.selectOption('#nc_rp_version', verValues[4]);
+    // Local full-novel character scanner -> early / middle / late stage lorebook entries
+    await page.fill('#nc_rp_scan_names', '林清雪, 师姐');
+    await page.selectOption('#nc_rp_scan_stages', '3');
+    await page.fill('#nc_rp_scan_radius', '120');
+    await click('#nc_do_rp_scan');
+    await idle();
+    assert.equal(await page.evaluate(() => window.scanPrompts.length), 3);
+    assert.ok(await page.evaluate(() => scanPrompts[0].includes('白衣') && scanPrompts[1].includes('拔剑') && scanPrompts[2].includes('黑斗篷')));
+    assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), 7);
     await click('#nc_rp_lore_add');
-    assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), 5);
-    await click('#nc_rp_lore_list .nc_lore_del >> nth=4');
-    assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), 4);
+    assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), 8);
+    await click('#nc_rp_lore_list .nc_lore_del >> nth=7');
+    assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), 7);
     const cardDl = page.waitForEvent('download');
     await click('#nc_rp_export_card');
     const cardJson = JSON.parse(fs.readFileSync(await (await cardDl).path()).toString());
@@ -372,12 +412,12 @@ async function check(browser) {
     assert.equal(cardJson.data.name, '长篇·剧情世界');
     assert.equal(cardJson.data.extensions.world, '长篇·剧情世界_世界书');
     assert.equal(cardJson.data.post_history_instructions, '强化尾注：去AI味+独立意志防OOC');
-    assert.equal(cardJson.data.character_book.entries.length, 4);
+    assert.equal(cardJson.data.character_book.entries.length, 7);
     assert.equal(cardJson.data.character_book.entries[0].constant, true);
     const loreDl = page.waitForEvent('download');
     await click('#nc_rp_export_lore');
     const loreJson = JSON.parse(fs.readFileSync(await (await loreDl).path()).toString());
-    assert.equal(Object.keys(loreJson.entries).length, 4);
+    assert.equal(Object.keys(loreJson.entries).length, 7);
     assert.deepEqual(loreJson.entries['1'].key, ['主角', '阿明']);
     // Direct import into SillyTavern imports both lorebook (/api/worldinfo/edit) and character card (/api/characters/import)
     const worldPayloads = [];
@@ -392,7 +432,7 @@ async function check(browser) {
     assert.ok(await page.evaluate(() => window.refreshedWorlds >= 1));
     assert.equal(worldPayloads.length, 1);
     assert.equal(worldPayloads[0].name, '长篇·剧情世界_世界书');
-    assert.equal(Object.keys(worldPayloads[0].data.entries).length, 4);
+    assert.equal(Object.keys(worldPayloads[0].data.entries).length, 7);
     await click('#nc_rp_import_lore');
     await idle();
     assert.equal(worldPayloads.length, 2);
