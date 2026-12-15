@@ -1204,9 +1204,9 @@ function buildCharaCardV2(p) {
     };
 }
 
-function buildStandaloneLorebook(p) {
+function buildStandaloneLorebook(p, entriesList = p.rp?.lorebook || []) {
     const entries = {};
-    (p.rp?.lorebook || []).forEach((e, idx) => {
+    entriesList.forEach((e, idx) => {
         entries[String(idx)] = {
             uid: idx,
             key: Array.isArray(e.keys) ? e.keys.filter(Boolean) : [],
@@ -1592,39 +1592,78 @@ function extractCharacterSnippets(p, aliases, { radius = 200, stages = 3, maxCha
     return { totalHits: allHits.length, stages: result };
 }
 
+async function fetchExtractedChars(p) {
+    const sums = p.summaries.filter(x => x?.text);
+    const s = settings();
+    let merged = '';
+    if (sums.length) {
+        merged = await compressToLimit(p.title, sums, Math.min(s.bibleInputChars, 20000));
+    } else if (!p.bible && p.source) {
+        const len = p.source.length;
+        merged = len <= 15000
+            ? p.source
+            : p.source.slice(0, 5000) + '\n……\n' + p.source.slice(Math.floor(len * 0.45), Math.floor(len * 0.45) + 5000) + '\n……\n' + tailText(p.source, 5000);
+    }
+    const raw = await callModel(PROMPTS.rpExtractChars(p.title, p.bible, merged), {
+        responseLength: Math.min(4096, Math.max(1536, s.utilityResponseTokens)),
+    });
+    const parsed = parseJsonBlock(raw);
+    const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.characters) ? parsed.characters : null;
+    if (!list?.length) throw new Error('未能解析出角色列表，请重试');
+    return list.map(c => {
+        const name = String(c?.name || '').trim();
+        const rawAliases = Array.isArray(c?.aliases) ? c.aliases : [];
+        const aliases = [...new Set([name, ...rawAliases.map(a => String(a || '').trim())].filter(Boolean))];
+        return { name, aliases, selected: true };
+    }).filter(c => c.name);
+}
+
 async function extractRpCharacters() {
     const p = current;
     if (!p?.source) return notify('warning', '请先导入原文');
-    const sums = p.summaries.filter(x => x?.text);
-    if (!p.bible && !sums.length) {
-        return notify('warning', '请先在「② 分析」生成故事档案或分段摘要，AI 才能准确提取全书人物与别称');
-    }
     await runTask('提取主要角色', async () => {
         setProgress('AI 正在梳理主要角色与别称…');
-        const s = settings();
-        const merged = sums.length ? await compressToLimit(p.title, sums, Math.min(s.bibleInputChars, 20000)) : '';
-        const raw = await callModel(PROMPTS.rpExtractChars(p.title, p.bible, merged), {
-            responseLength: Math.min(4096, Math.max(1536, s.utilityResponseTokens)),
-        });
-        const parsed = parseJsonBlock(raw);
-        const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.characters) ? parsed.characters : null;
-        if (!list?.length) throw new Error('未能解析出角色列表，请重试');
         const rp = ensureRp(p);
-        rp.extractedChars = list.map(c => {
-            const name = String(c?.name || '').trim();
-            const rawAliases = Array.isArray(c?.aliases) ? c.aliases : [];
-            const aliases = [...new Set([name, ...rawAliases.map(a => String(a || '').trim())].filter(Boolean))];
-            return { name, aliases, selected: true };
-        }).filter(c => c.name);
+        rp.extractedChars = await fetchExtractedChars(p);
         renderRpCharChips(rp);
         await saveNow();
-        notify('success', `已提取 ${rp.extractedChars.length} 位主要角色及别称，可勾选后批量检索建档`);
+        notify('success', `已提取 ${rp.extractedChars.length} 位主要角色及别称，可勾选后批量检索或一键生成纯角色世界书`);
     });
 }
 
-async function runCharStageScan(p, charList, { radius, stages }) {
+function getCharOnlyLoreEntries(p) {
+    const list = p?.rp?.lorebook || [];
+    return list.filter(e => e.stageChar && e.stageChar !== '__plot__');
+}
+
+async function buildCharactersOnlyLorebook() {
+    const p = current;
+    if (!p?.source) return notify('warning', '请先导入原文');
+    const radius = Math.min(800, Math.max(80, Number($('#nc_rp_scan_radius').val()) || 200));
+    const stages = Math.min(3, Math.max(1, Number($('#nc_rp_scan_stages').val()) || 3));
+    await runTask('生成纯角色世界书', async () => {
+        const rp = ensureRp(p);
+        preserveCurrentVersion(rp);
+        if (!rp.extractedChars?.length) {
+            setProgress('AI 正在提取全书主要角色与别称…');
+            rp.extractedChars = await fetchExtractedChars(p);
+            renderRpCharChips(rp);
+            await saveNow();
+        }
+        const selected = rp.extractedChars.filter(c => c.selected && c.aliases?.length);
+        if (!selected.length) throw new Error('请至少勾选一位角色');
+        // 只保留角色条目，清掉非角色杂项（旧版本已自动归档）
+        rp.lorebook = [];
+        renderRpLorebook();
+        const { totalAdded, totalHitsAll } = await runCharStageScan(p, selected, { radius, stages, versionPrefix: '纯角色世界书' });
+        if (!totalAdded) return notify('warning', '选中角色在原文中均未检索到出场记录');
+        notify('success', `纯角色世界书已生成：${selected.length} 位角色（共命中 ${totalHitsAll} 处），${totalAdded} 条角色条目`);
+    });
+}
+
+async function runCharStageScan(p, charList, { radius, stages, versionPrefix = '' }) {
     const rp = ensureRp(p);
-    preserveCurrentVersion(rp);
+    if (!versionPrefix) preserveCurrentVersion(rp);
     const s = settings();
     let totalAdded = 0;
     let totalHitsAll = 0;
@@ -1665,7 +1704,9 @@ async function runCharStageScan(p, charList, { radius, stages }) {
         }
     }
     if (totalAdded) {
-        const tag = charList.length === 1 ? `角色检索·${charList[0].name}(${totalAdded}期)` : `批量角色检索(${charList.length}人/${totalAdded}条)`;
+        const tag = versionPrefix
+            ? `${versionPrefix}(${charList.length}人/${totalAdded}条)`
+            : (charList.length === 1 ? `角色检索·${charList[0].name}(${totalAdded}期)` : `批量角色检索(${charList.length}人/${totalAdded}条)`);
         pushRpVersion(rp, tag);
         renderRp();
         await saveNow();
@@ -1976,13 +2017,16 @@ async function refreshSTWorldList() {
     } catch { /* 非酒馆标准路径或测试环境忽略 */ }
 }
 
-async function importLorebookToST({ fallbackDownload = true } = {}) {
+async function importLorebookToST({ fallbackDownload = true, charsOnly = false } = {}) {
     const p = current;
     if (!p) return notify('warning', '请先选择项目');
-    const list = p.rp?.lorebook || [];
-    if (!list.length) return notify('warning', '暂无世界书条目，请先生成或新增');
-    const name = rpWorldName(p);
-    const data = buildStandaloneLorebook(p);
+    const list = charsOnly ? getCharOnlyLoreEntries(p) : (p.rp?.lorebook || []);
+    if (!list.length) {
+        return notify('warning', charsOnly ? '暂无角色世界书条目，请先点「一键纯角色世界书」或检索角色' : '暂无世界书条目，请先生成或新增');
+    }
+    const baseTitle = (p.title || 'novel').trim().replace(/[\\/:*?"<>|]/g, '_');
+    const name = charsOnly ? `${baseTitle}_角色世界书` : rpWorldName(p);
+    const data = buildStandaloneLorebook(p, list);
     try {
         const c = ctx();
         if (typeof c.saveWorldInfo === 'function') {
@@ -2225,7 +2269,8 @@ const PANEL_HTML = `
           <div class="nc_row nc_chunk_custom">
             <span class="nc_chunk_label">全书角色检索建档</span>
             <div class="menu_button" id="nc_do_rp_extract_chars"><i class="fa-solid fa-user-tag"></i> AI 提取角色与别称</div>
-            <div class="menu_button nc_primary" id="nc_do_rp_scan_batch"><i class="fa-solid fa-layer-group"></i> 批量检索选中角色</div>
+            <div class="menu_button" id="nc_do_rp_scan_batch"><i class="fa-solid fa-layer-group"></i> 批量检索选中角色</div>
+            <div class="menu_button nc_primary" id="nc_do_rp_chars_only_lore"><i class="fa-solid fa-address-book"></i> 一键纯角色世界书</div>
           </div>
           <div id="nc_rp_char_chips" class="nc_row nc_char_chips"></div>
           <div class="nc_row nc_chunk_custom">
@@ -2240,7 +2285,11 @@ const PANEL_HTML = `
             <input type="number" id="nc_rp_scan_radius" class="text_pole" min="80" max="800" step="20" value="200" aria-label="前后检索字数" title="每次命中前后截取字数">
             <div class="menu_button" id="nc_do_rp_scan"><i class="fa-solid fa-magnifying-glass"></i> 检索单人分期</div>
           </div>
-          <div class="nc_note">先让 AI 提取全书主要角色与别称，本地脚本再按前后字数优先抓取包含外貌、衣橱穿着、神态动作、原话台词与喜好的原文片段，分期总结成世界书条目。</div>
+          <div class="nc_row">
+            <div class="menu_button" id="nc_rp_import_chars_lore"><i class="fa-solid fa-book-bookmark"></i> 导入纯角色世界书</div>
+            <div class="menu_button" id="nc_rp_export_chars_lore"><i class="fa-solid fa-download"></i> 导出纯角色世界书</div>
+          </div>
+          <div class="nc_note">「一键纯角色世界书」不生成角色卡和杂项，直接提取全书主要角色并按分期制成纯净的角色世界书（旧版本自动保留，支持直接导入酒馆或单独导出）。</div>
         </div>
         <div class="nc_chunk_bar">
           <div class="nc_row nc_chunk_custom">
@@ -2923,7 +2972,16 @@ function bindEvents() {
     }));
     $doc.on('click', '#nc_do_rp_extract_chars', extractRpCharacters);
     $doc.on('click', '#nc_do_rp_scan_batch', scanSelectedCharacters);
+    $doc.on('click', '#nc_do_rp_chars_only_lore', buildCharactersOnlyLorebook);
     $doc.on('click', '#nc_do_rp_scan', scanCharacterStages);
+    $doc.on('click', '#nc_rp_import_chars_lore', () => changeProject(() => importLorebookToST({ charsOnly: true })));
+    $doc.on('click', '#nc_rp_export_chars_lore', () => {
+        if (!current) return notify('warning', '请先选择项目');
+        const list = getCharOnlyLoreEntries(current);
+        if (!list.length) return notify('warning', '暂无角色世界书条目，请先点「一键纯角色世界书」或检索角色');
+        const safeName = (current.title || 'novel').trim().replace(/[\\/:*?"<>|]/g, '_');
+        download(`${safeName}_角色世界书.json`, JSON.stringify(buildStandaloneLorebook(current, list), null, 2), 'application/json');
+    });
     $doc.on('click', '#nc_rp_add_chapter_greet', addChapterGreetingToCard);
     $doc.on('click', '#nc_do_rp_plot_lore', () => changeProject(buildPlotSummaryLorebook));
     $doc.on('click', '#nc_do_rp_corpus', () => changeProject(buildStyleCorpusEntry));

@@ -489,6 +489,19 @@ async function check(browser) {
     await click('#nc_rp_import_lore');
     await idle();
     assert.equal(worldPayloads.length, 2);
+    // Characters-only lorebook: export & direct import only character entries, and one-click rebuild
+    const charsOnlyDl = page.waitForEvent('download');
+    await click('#nc_rp_export_chars_lore');
+    const charsOnlyJson = JSON.parse(fs.readFileSync(await (await charsOnlyDl).path()).toString());
+    assert.equal(Object.keys(charsOnlyJson.entries).length, 3);
+    await click('#nc_rp_import_chars_lore');
+    await idle();
+    assert.equal(worldPayloads.length, 3);
+    assert.equal(worldPayloads[2].name, '长篇_角色世界书');
+    assert.equal(Object.keys(worldPayloads[2].data.entries).length, 3);
+    await click('#nc_do_rp_chars_only_lore');
+    await idle();
+    assert.equal(await page.locator('#nc_rp_lore_list .nc_lore_item').count(), 3);
     // Fallback download when direct import fails
     await page.unroute('**/api/characters/import');
     await page.route('**/api/characters/import', route => route.fulfill({ status: 500, body: 'err' }));
