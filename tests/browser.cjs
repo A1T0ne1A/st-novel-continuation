@@ -538,8 +538,52 @@ async function check(browser) {
     assert.equal(await page.evaluate(() => host.extensionSettings.novel_continuation.utilityResponseTokens), 1792);
     await page.fill('[data-nc-setting="summaryBudgetChars"]', '0');
     assert.equal(await page.evaluate(() => host.extensionSettings.novel_continuation.summaryBudgetChars), 0);
+    // Independent API modes: Custom OpenAI-compatible API & SillyTavern Connection Manager Profile
+    await click('#nc_wand');
+    await click('#nc_tools');
+    await click('#nc_open_api');
+    await page.evaluate(() => {
+        window.stCalls = 0;
+        window.profileCalls = [];
+        host.generateRaw = async () => { window.stCalls++; return 'ST'; };
+        host.extensionSettings.connectionManager = { profiles: [{ id: 'prof-1', name: 'Gemini Pro', model: 'gemini-4' }] };
+        host.ConnectionManagerRequestService = {
+            sendRequest: async (id, messages) => { window.profileCalls.push({ id, messages }); return { content: 'OK' }; },
+        };
+    });
+    const customReqs = [];
+    await page.route('http://127.0.0.1:18080/v1/models', route => route.fulfill({
+        status: 200, contentType: 'application/json', body: JSON.stringify({ data: [{ id: 'pg-gemini-4-neon' }] }),
+    }));
+    await page.route('http://127.0.0.1:18080/v1/chat/completions', async route => {
+        customReqs.push({ auth: route.request().headers().authorization, body: route.request().postDataJSON() });
+        await route.fulfill({
+            status: 200, contentType: 'application/json',
+            body: JSON.stringify({ choices: [{ message: { content: 'OK' } }] }),
+        });
+    });
+    await page.selectOption('#nc_api_panel [data-nc-setting="apiMode"]', 'custom');
+    await page.fill('#nc_api_panel [data-nc-setting="customApiUrl"]', 'http://127.0.0.1:18080');
+    await page.fill('#nc_api_panel [data-nc-setting="customApiKey"]', 'test-secret-key');
+    await click('#nc_api_panel .nc_fetch_models');
+    await page.waitForFunction(() => host.extensionSettings.novel_continuation.customApiModel === 'pg-gemini-4-neon');
+    await click('#nc_api_panel .nc_test_api');
+    await idle();
+    assert.equal(customReqs.length, 1);
+    assert.equal(customReqs[0].auth, 'Bearer test-secret-key');
+    assert.equal(customReqs[0].body.model, 'pg-gemini-4-neon');
+    assert.equal(await page.evaluate(() => window.stCalls), 0);
+    await page.selectOption('#nc_api_panel [data-nc-setting="apiMode"]', 'profile');
+    await page.selectOption('#nc_api_panel [data-nc-setting="apiProfileId"]', 'prof-1');
+    await click('#nc_api_panel .nc_test_api');
+    await idle();
+    assert.equal(await page.evaluate(() => window.profileCalls.length), 1);
+    assert.equal(await page.evaluate(() => window.profileCalls[0].id), 'prof-1');
+    assert.equal(await page.evaluate(() => window.stCalls), 0);
+    await click('#nc_close_api');
+    await click('#nc_close');
     assert.deepEqual(errors, []);
-    console.log('PASS backup round-trip, invalid files and zero budget');
+    console.log('PASS backup round-trip, invalid files, zero budget, and independent API modes');
 }
 
 (async () => {

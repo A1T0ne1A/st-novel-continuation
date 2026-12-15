@@ -24,6 +24,12 @@ const DEFAULT_SETTINGS = {
     targetChapterLength: 3000,  // 每章目标字数
     responseTokens: 4096,       // 续写单次回复的最大 token
     utilityResponseTokens: 3072,// 摘要 / 档案等辅助任务的最大 token
+    apiMode: 'st',              // 'st' (跟随酒馆) | 'profile' (酒馆连接配置) | 'custom' (独立 OpenAI 兼容 API)
+    apiProfileId: '',           // 酒馆 Connection Manager 配置 ID
+    customApiUrl: '',           // 独立 API Base URL（如 http://127.0.0.1:18080/v1）
+    customApiKey: '',           // 独立 API Key / 代理密码（不随项目备份导出）
+    customApiModel: '',         // 独立 API 模型名
+    customApiTemp: 0.7,         // 独立 API 温度（0 ~ 2）
     lastProjectId: null,
     systemPrompt: `你是一位经验丰富的网络小说作者，现在接手一部原作者断更（"太监"）的小说，负责把它续写下去。
 要求：
@@ -282,7 +288,13 @@ function settings() {
     const s = all[MODULE];
     for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
         if (s[k] === undefined) s[k] = v;
-        if (typeof v === 'number' && (!Number.isSafeInteger(s[k]) || s[k] < (k === 'summaryBudgetChars' ? 0 : 1))) s[k] = v;
+        if (k === 'customApiTemp') {
+            if (typeof s[k] !== 'number' || !Number.isFinite(s[k]) || s[k] < 0 || s[k] > 2) s[k] = v;
+        } else if (k === 'apiMode') {
+            if (!['st', 'profile', 'custom'].includes(s[k])) s[k] = v;
+        } else if (typeof v === 'number' && (!Number.isSafeInteger(s[k]) || s[k] < (k === 'summaryBudgetChars' ? 0 : 1))) {
+            s[k] = v;
+        }
     }
     return s;
 }
@@ -778,12 +790,101 @@ function isObjectStyleGenerateRaw(fn) {
 }
 
 let modelPending = false;
+let activeAbort = null;
+
+function normalizeChatEndpoint(rawUrl) {
+    const u = String(rawUrl || '').trim().replace(/\/+$/, '');
+    if (!u) throw new Error('请先在 API 设置中填写独立 API 地址');
+    if (/\/chat\/completions$/i.test(u)) return u;
+    if (/\/v1(?:beta\/openai)?$/i.test(u) || /\/api\/v\d+$/i.test(u)) return `${u}/chat/completions`;
+    return `${u}/v1/chat/completions`;
+}
+
+function normalizeModelsEndpoint(rawUrl) {
+    return normalizeChatEndpoint(rawUrl).replace(/\/chat\/completions$/i, '/models');
+}
+
+function listSTProfiles() {
+    const profiles = ctx().extensionSettings?.connectionManager?.profiles;
+    return Array.isArray(profiles) ? profiles : [];
+}
+
+function extractModelText(data) {
+    if (typeof data === 'string') return data.trim();
+    if (typeof data?.content === 'string') return data.content.trim();
+    const msg = data?.choices?.[0]?.message?.content ?? data?.choices?.[0]?.text;
+    if (typeof msg === 'string') return msg.trim();
+    if (Array.isArray(msg)) return msg.map(p => (typeof p === 'string' ? p : p?.text || '')).join('').trim();
+    return '';
+}
+
+async function callCustomApi(prompt, { system = '', responseLength, signal } = {}) {
+    const s = settings();
+    const endpoint = normalizeChatEndpoint(s.customApiUrl);
+    const model = String(s.customApiModel || '').trim();
+    if (!model) throw new Error('请先在 API 设置中填写独立 API 模型名称');
+    const headers = { 'Content-Type': 'application/json' };
+    if (s.customApiKey) headers.Authorization = `Bearer ${s.customApiKey}`;
+    const messages = [];
+    if (system) messages.push({ role: 'system', content: system });
+    messages.push({ role: 'user', content: prompt });
+    const body = { model, messages, temperature: s.customApiTemp, stream: false };
+    if (Number.isSafeInteger(responseLength) && responseLength > 0) body.max_tokens = responseLength;
+    let res;
+    try {
+        res = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(body), signal });
+    } catch (e) {
+        if (e?.name === 'AbortError' || abortFlag) throw new Error('已中止');
+        throw new Error(`独立 API 请求失败（${e.message || '网络或跨域 CORS 被拒，可改用“酒馆连接配置”模式'}）`);
+    }
+    const text = await res.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch { /* non-json error */ }
+    if (!res.ok) {
+        const msg = json?.error?.message || json?.message || text.slice(0, 200) || `HTTP ${res.status}`;
+        throw new Error(`独立 API 错误 (${res.status})：${msg}`);
+    }
+    const out = extractModelText(json ?? text);
+    if (!out) throw new Error('独立 API 返回为空，请检查模型名称或是否被过滤');
+    return out;
+}
+
+async function callProfileApi(prompt, { system = '', responseLength, signal } = {}) {
+    const s = settings();
+    const svc = ctx().ConnectionManagerRequestService;
+    if (!svc || typeof svc.sendRequest !== 'function') {
+        throw new Error('当前 SillyTavern 版本不支持 ConnectionManagerRequestService，请改用“独立 OpenAI 兼容 API”或升级酒馆');
+    }
+    if (!s.apiProfileId) throw new Error('请先在 API 设置中选择一个酒馆 API 连接配置');
+    const messages = [];
+    if (system) messages.push({ role: 'system', content: system });
+    messages.push({ role: 'user', content: prompt });
+    const res = await svc.sendRequest(s.apiProfileId, messages, responseLength || 2048, {
+        stream: false,
+        signal,
+        extractData: true,
+        includePreset: false,
+        includeInstruct: false,
+    });
+    const out = extractModelText(res);
+    if (!out) throw new Error('所选连接配置返回为空，请检查配置是否可用');
+    return out;
+}
+
 async function callModel(prompt, { system = '', responseLength } = {}) {
     if (abortFlag) throw new Error('已中止');
-    const { generateRaw, generateRawData } = ctx();
-    if (typeof generateRaw !== 'function') throw new Error('当前 SillyTavern 版本没有 generateRaw，请升级');
+    const s = settings();
     modelPending = true;
+    activeAbort = new AbortController();
     try {
+        if (s.apiMode === 'custom') {
+            return await callCustomApi(prompt, { system, responseLength, signal: activeAbort.signal });
+        }
+        if (s.apiMode === 'profile') {
+            return await callProfileApi(prompt, { system, responseLength, signal: activeAbort.signal });
+        }
+        const { generateRaw, generateRawData } = ctx();
+        if (typeof generateRaw !== 'function') throw new Error('当前 SillyTavern 版本没有 generateRaw，请升级');
         // 新版宿主还提供 generateRawData，包装或绑定后的函数无法可靠地检查形参。
         const objectMode = typeof generateRawData === 'function' || isObjectStyleGenerateRaw(generateRaw);
         const raw = objectMode
@@ -793,6 +894,7 @@ async function callModel(prompt, { system = '', responseLength } = {}) {
         if (!out) throw new Error('模型返回为空，请检查 API 连接或是否被过滤');
         return out;
     } finally {
+        activeAbort = null;
         modelPending = false;
         if (abortFlag) throw new Error('已中止');
     }
@@ -802,7 +904,10 @@ function stopAll() {
     if (!busy || abortFlag) return;
     abortFlag = true;
     setProgress('正在停止，等待当前请求结束…');
-    if (modelPending) {
+    if (activeAbort) {
+        try { activeAbort.abort(); } catch { /* ignore */ }
+    }
+    if (modelPending && settings().apiMode === 'st') {
         try { ctx().stopGeneration?.(); } catch { /* 旧版宿主可能不支持取消 */ }
     }
 }
@@ -2134,6 +2239,7 @@ const PANEL_HTML = `
     <div id="nc_actions" hidden>
       <div class="menu_button" id="nc_new" title="新建项目（导入 txt）"><i class="fa-solid fa-file-import"></i> 导入</div>
       <div class="menu_button" id="nc_rename"><i class="fa-solid fa-pen"></i> 重命名</div>
+      <div class="menu_button" id="nc_open_api"><i class="fa-solid fa-plug"></i> 独立 API</div>
       <div class="menu_button" id="nc_export"><i class="fa-solid fa-download"></i> 续写 TXT</div>
       <div class="menu_button" id="nc_export_full"><i class="fa-solid fa-download"></i> 全文 TXT</div>
       <div class="menu_button" id="nc_backup">备份 JSON</div>
@@ -2157,6 +2263,41 @@ const PANEL_HTML = `
     </div>
 
     <div class="nc_body">
+      <div id="nc_api_panel" class="nc_chunk_bar" hidden>
+        <div class="nc_row nc_rp_lore_head">
+          <b><i class="fa-solid fa-plug"></i> 插件独立 API 设置（不影响酒馆主聊天）</b>
+          <div class="menu_button" id="nc_close_api">收起</div>
+        </div>
+        <div class="nc_row nc_chunk_custom">
+          <select class="text_pole" data-nc-setting="apiMode" aria-label="API 模式">
+            <option value="st">跟随酒馆当前 API（默认）</option>
+            <option value="profile">使用酒馆「API 连接配置」（推荐·无跨域）</option>
+            <option value="custom">独立 OpenAI 兼容 API（直连反代/接口）</option>
+          </select>
+        </div>
+        <div class="nc_api_profile_fields" style="display:none">
+          <div class="nc_row nc_chunk_custom">
+            <select class="text_pole nc_profile_select" data-nc-setting="apiProfileId" aria-label="酒馆连接配置"></select>
+            <div class="menu_button nc_refresh_profiles">刷新配置</div>
+          </div>
+          <div class="nc_note">直接调用你在酒馆「API 连接配置」里保存的任意配置，不切换当前聊天模型，也走酒馆后端无跨域限制。</div>
+        </div>
+        <div class="nc_api_custom_fields" style="display:none">
+          <input type="text" class="text_pole" data-nc-setting="customApiUrl" placeholder="API 地址（如 http://127.0.0.1:18080 或 https://xxx/v1）">
+          <input type="password" class="text_pole" data-nc-setting="customApiKey" placeholder="API Key / 代理密码（不随项目备份导出）" autocomplete="off">
+          <div class="nc_row nc_chunk_custom">
+            <input type="text" class="text_pole" data-nc-setting="customApiModel" list="nc_custom_models" placeholder="模型名称（如 gemini-2.5-flash / deepseek-chat）">
+            <datalist id="nc_custom_models"></datalist>
+            <input type="number" class="text_pole nc_api_temp" data-nc-setting="customApiTemp" min="0" max="2" step="0.1" title="温度 (0~2)" aria-label="温度">
+            <div class="menu_button nc_fetch_models">拉取模型</div>
+          </div>
+          <div class="nc_note">支持所有 OpenAI 兼容接口；如遇浏览器跨域 CORS 限制，请改选上方「使用酒馆 API 连接配置」。</div>
+        </div>
+        <div class="nc_row">
+          <div class="menu_button nc_primary nc_test_api"><i class="fa-solid fa-bolt"></i> 测试连接</div>
+        </div>
+      </div>
+
       <div class="nc_page" data-page="source">
         <div id="nc_empty">从「项目」导入 TXT 或恢复 JSON 备份，也可以在下面粘贴原文新建。</div>
         <div id="nc_stats" class="nc_note"></div>
@@ -2359,6 +2500,31 @@ const SETTINGS_HTML = `
         <label>每段摘要目标字数 <input type="number" class="text_pole" data-nc-setting="summaryLength" min="100" step="50"></label>
         <label>辅助任务最大 token <input type="number" class="text_pole" data-nc-setting="utilityResponseTokens" min="256" step="256"></label>
         <label>档案输入上限字数 <input type="number" class="text_pole" data-nc-setting="bibleInputChars" min="5000" step="5000"></label>
+      </div>
+      <label>插件 API 来源（可与酒馆主聊天独立）</label>
+      <select class="text_pole" data-nc-setting="apiMode">
+        <option value="st">跟随酒馆当前 API（默认）</option>
+        <option value="profile">使用酒馆「API 连接配置」（不切主聊天）</option>
+        <option value="custom">独立 OpenAI 兼容 API</option>
+      </select>
+      <div class="nc_api_profile_fields" style="display:none">
+        <label>选择酒馆连接配置</label>
+        <div class="nc_row">
+          <select class="text_pole nc_profile_select" data-nc-setting="apiProfileId"></select>
+          <div class="menu_button nc_refresh_profiles">刷新配置</div>
+        </div>
+      </div>
+      <div class="nc_api_custom_fields" style="display:none">
+        <div class="nc_grid">
+          <label>独立 API 地址 <input type="text" class="text_pole" data-nc-setting="customApiUrl" placeholder="http://127.0.0.1:18080/v1"></label>
+          <label>API Key / 代理密码 <input type="password" class="text_pole" data-nc-setting="customApiKey" autocomplete="off"></label>
+          <label>模型名称 <input type="text" class="text_pole" data-nc-setting="customApiModel" list="nc_custom_models"></label>
+          <label>温度 (0~2) <input type="number" class="text_pole" data-nc-setting="customApiTemp" min="0" max="2" step="0.1"></label>
+        </div>
+        <div class="nc_row">
+          <div class="menu_button nc_fetch_models">拉取模型列表</div>
+          <div class="menu_button nc_test_api">测试连接</div>
+        </div>
       </div>
       <label>续写系统提示词</label>
       <textarea class="text_pole" rows="8" data-nc-setting="systemPrompt"></textarea>
@@ -3087,16 +3253,67 @@ function bindEvents() {
         markDirty();
     });
 
+    $doc.on('click', '#nc_open_api', () => {
+        showActions(false);
+        refreshProfileOptions();
+        const box = $('#nc_api_panel');
+        box.prop('hidden', !box.prop('hidden'));
+        $('#nc_panel .nc_body').scrollTop(0);
+    });
+    $doc.on('click', '#nc_close_api', () => $('#nc_api_panel').prop('hidden', true));
+    $doc.on('click', '.nc_refresh_profiles', () => {
+        const count = refreshProfileOptions();
+        notify('info', count ? `已读取 ${count} 个酒馆 API 连接配置` : '未读取到酒馆 API 连接配置，请先在酒馆插头图标里保存配置');
+    });
+    $doc.on('click', '.nc_fetch_models', async () => {
+        try {
+            const s = settings();
+            const url = normalizeModelsEndpoint(s.customApiUrl);
+            const headers = {};
+            if (s.customApiKey) headers.Authorization = `Bearer ${s.customApiKey}`;
+            const res = await fetch(url, { headers });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const data = await res.json();
+            const ids = (Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : [])
+                .map(x => (typeof x === 'string' ? x : x?.id)).filter(Boolean);
+            if (!ids.length) return notify('warning', '接口未返回模型列表，请手动填写模型名');
+            $('#nc_custom_models').html(ids.map(id => `<option value="${esc(id)}"></option>`).join(''));
+            if (!s.customApiModel) {
+                s.customApiModel = ids[0];
+                fillSettingsUI();
+                saveSettings();
+            }
+            notify('success', `已拉取 ${ids.length} 个模型，可在模型输入框下拉选择`);
+        } catch (e) {
+            notify('error', `拉取模型失败：${e.message}`);
+        }
+    });
+    $doc.on('click', '.nc_test_api', () => runTask('测试 API 连接', async () => {
+        setProgress('正在测试当前所选 API 连接…');
+        const reply = await callModel('请只回复 OK 两个字母。', { responseLength: 32 });
+        notify('success', `连接成功！模型回复：${reply.slice(0, 40)}`);
+    }));
+
     // 设置面板
     $doc.on('click', '#nc_open_from_settings', openPanel);
     $doc.on('input change', '[data-nc-setting]', function (e) {
         const key = this.dataset.ncSetting;
+        const isFloat = key === 'customApiTemp';
         const value = this.type === 'number' ? this.valueAsNumber : this.value;
-        if (this.type === 'number' && (!Number.isSafeInteger(value) || value < Number(this.min))) {
-            if (e.type === 'change') this.value = settings()[key];
-            return;
+        if (this.type === 'number') {
+            const min = Number(this.min);
+            const max = this.max !== '' ? Number(this.max) : Infinity;
+            const ok = isFloat ? (Number.isFinite(value) && value >= min && value <= max)
+                : (Number.isSafeInteger(value) && value >= min && value <= max);
+            if (!ok) {
+                if (e.type === 'change') this.value = settings()[key];
+                return;
+            }
         }
         settings()[key] = value;
+        // 同步工作台和扩展设置里同名的控件
+        $(`[data-nc-setting="${key}"]`).not(this).val(value);
+        if (key === 'apiMode') syncApiModeUI();
         if (key === 'chunkChars') syncSummaryParams(value);
         else saveSettings();
         if (key === 'chunkChars' || key === 'summaryLength' || key === 'utilityResponseTokens') renderChunkControls();
@@ -3109,11 +3326,33 @@ function bindEvents() {
     });
 }
 
+function refreshProfileOptions() {
+    const profiles = listSTProfiles();
+    const cur = settings().apiProfileId;
+    const html = profiles.length
+        ? ['<option value="">（请选择酒馆连接配置）</option>', ...profiles.map(p =>
+            `<option value="${esc(p.id)}" ${p.id === cur ? 'selected' : ''}>${esc(p.name || p.id)}${p.model ? ` (${esc(p.model)})` : ''}</option>`
+        )].join('')
+        : '<option value="">（未找到已保存的连接配置）</option>';
+    $('.nc_profile_select').html(html);
+    if (cur && profiles.some(p => p.id === cur)) $('.nc_profile_select').val(cur);
+    return profiles.length;
+}
+
+function syncApiModeUI() {
+    const mode = settings().apiMode;
+    $('.nc_api_profile_fields').toggle(mode === 'profile');
+    $('.nc_api_custom_fields').toggle(mode === 'custom');
+    if (mode === 'profile') refreshProfileOptions();
+}
+
 function fillSettingsUI() {
     const s = settings();
+    refreshProfileOptions();
     $('[data-nc-setting]').each(function () {
         $(this).val(s[$(this).data('nc-setting')]);
     });
+    syncApiModeUI();
 }
 
 function addWandButton() {

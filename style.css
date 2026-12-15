@@ -240,8 +240,24 @@
 }
 
 #nc_panel #nc_rp_chapter_num,
-#nc_panel #nc_rp_scan_radius {
+#nc_panel #nc_rp_scan_radius,
+#nc_panel .nc_api_temp {
     flex: 0 1 92px;
+}
+
+#nc_panel #nc_api_panel {
+    margin-bottom: 10px;
+}
+
+#nc_panel #nc_api_panel[hidden] {
+    display: none;
+}
+
+#nc_panel .nc_api_custom_fields,
+#nc_panel .nc_api_profile_fields {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
 }
 
 #nc_panel .nc_rp_extra,
